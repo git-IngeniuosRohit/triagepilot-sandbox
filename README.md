@@ -82,6 +82,20 @@ Before submission, complete these measurements and record the actual values:
 
 Do not publish a speed-up percentage until those three measurements exist.
 
+### Live 6-Issue Time Study (Placeholder — Fill After Running Timed Issues)
+
+> **Placeholder only:** No timing measurements have been entered below yet. Record stopwatch values from 6 realistic issues before final submission.
+
+| Issue # | Manual Baseline (s) | TriagePilot Agent Duration (s) | Total Human Review + Agent Time (s) | Notes / AI Source |
+|---|---|---|---|---|
+| `#1` | _TBD_ | _TBD (from UI)_ | _TBD_ | _TBD_ |
+| `#2` | _TBD_ | _TBD (from UI)_ | _TBD_ | _TBD_ |
+| `#3` | _TBD_ | _TBD (from UI)_ | _TBD_ | _TBD_ |
+| `#4` | _TBD_ | _TBD (from UI)_ | _TBD_ | _TBD_ |
+| `#5` | _TBD_ | _TBD (from UI)_ | _TBD_ | _TBD_ |
+| `#6` | _TBD_ | _TBD (from UI)_ | _TBD_ | _TBD_ |
+| **Median** | _TBD_ | _TBD_ | _TBD_ | — |
+
 ---
 
 ## 🚀 Features

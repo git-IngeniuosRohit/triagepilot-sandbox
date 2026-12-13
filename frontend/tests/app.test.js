@@ -197,6 +197,7 @@ async function cleanup(root) {
   await act(async () => {
     root.unmount();
   });
+  dom.window.localStorage?.clear();
   document.body.innerHTML = '';
 }
 
@@ -401,7 +402,7 @@ test('reports triage failures and does not fabricate completed agent stages', as
 
     await clickNav(container, 'history');
     await waitFor(
-      () => container.textContent.includes('No completed runs this session'),
+      () => container.textContent.includes('No saved runs yet'),
       'Expected failed requests to stay out of completed history',
     );
   } finally {
@@ -821,6 +822,203 @@ test('opens and closes the issue details drawer without leaving the workspace', 
       () => !container.querySelector('[data-testid="issue-drawer"]'),
       'Expected Escape to close the issue drawer',
     );
+  } finally {
+    await cleanup(root);
+  }
+});
+
+test('persists run history and reply-tone preferences in localStorage and clears history cleanly', async () => {
+  installFetch(liveRouter());
+  const firstRender = await renderApp();
+
+  try {
+    await waitFor(
+      () => firstRender.container.textContent.includes(LIVE_ISSUES[0].title),
+      'Expected live issues on first render',
+    );
+    await clickNav(firstRender.container, 'queue');
+    await waitFor(
+      () => firstRender.container.querySelector('button[data-issue-number="2"]'),
+      'Expected issue #2 in queue',
+    );
+    await act(async () => {
+      firstRender.container.querySelector('button[data-issue-number="2"]').click();
+    });
+    await waitFor(
+      () => firstRender.container.querySelector('#reply-tone-pref'),
+      'Expected reply tone preference selector and execution plan',
+    );
+
+    const plan = firstRender.container.querySelector('[data-testid="execution-plan"]');
+    assert.ok(plan, 'Expected pre-dispatch execution plan');
+    assert.match(plan.textContent, /Fetch GitHub context/);
+    assert.match(plan.textContent, /Deterministic self-check/);
+
+    await act(async () => {
+      const select = firstRender.container.querySelector('#reply-tone-pref');
+      select.value = 'concise';
+      select.dispatchEvent(new dom.window.Event('change', { bubbles: true }));
+    });
+    await act(async () => {
+      firstRender.container.querySelector('[data-action="run-triage"]').click();
+    });
+    await waitFor(
+      () => firstRender.container.querySelector('#triage-reply-draft'),
+      'Expected triage completion',
+    );
+  } finally {
+    await act(async () => {
+      firstRender.root.unmount();
+    });
+    document.body.innerHTML = '';
+  }
+
+  // Re-mount without clearing localStorage to verify persistence across reloads.
+  installFetch(liveRouter());
+  const secondRender = await renderApp();
+  try {
+    await waitFor(
+      () => secondRender.container.textContent.includes(LIVE_ISSUES[0].title),
+      'Expected live issues on reload',
+    );
+    await clickNav(secondRender.container, 'history');
+    await waitFor(
+      () => secondRender.container.querySelector('.history-row'),
+      'Expected persisted run from localStorage to render in Run History',
+    );
+    assert.ok(secondRender.container.textContent.includes('#2'));
+
+    await act(async () => {
+      secondRender.container.querySelector('[data-action="clear-history"]').click();
+    });
+    await waitFor(
+      () => secondRender.container.textContent.includes('No saved runs yet'),
+      'Expected Clear history to remove saved runs',
+    );
+    assert.equal(dom.window.localStorage.getItem('triagepilot.v1.runs'), null);
+    assert.match(
+      dom.window.localStorage.getItem('triagepilot.v1.preferences') || '',
+      /concise/,
+    );
+  } finally {
+    await cleanup(secondRender.root);
+  }
+});
+
+test('renders backend tool_trace and self_check verification in Activity and Approval Center', async () => {
+  installFetch(
+    liveRouter({
+      triageResult: {
+        ...TRIAGE_RESULT,
+        labels: ['duplicate'],
+        already_applied_labels: ['bug', 'crash'],
+        self_check: {
+          passed: false,
+          removed_existing_labels: ['bug', 'crash'],
+          removed_self_duplicate: true,
+          new_repo_labels: [],
+          notes: ['Filtered 2 label(s) already on issue #2: bug, crash.'],
+        },
+        tool_trace: [
+          {
+            tool: 'github.get_issue',
+            purpose: 'Fetch target issue',
+            status: 'ok',
+            detail: 'Issue #2 retrieved.',
+          },
+          {
+            tool: 'triage.self_check',
+            purpose: 'Verify net-new labels',
+            status: 'ok',
+            detail: 'Filtered bug, crash.',
+          },
+        ],
+      },
+    }),
+  );
+  const { container, root } = await renderApp();
+
+  try {
+    await waitFor(
+      () => container.textContent.includes(LIVE_ISSUES[0].title),
+      'Expected live issues',
+    );
+    await openIssueAndRunTriage(container, 2);
+    await waitFor(
+      () => container.querySelector('#triage-reply-draft'),
+      'Expected triage completion',
+    );
+
+    await clickNav(container, 'activity');
+    await waitFor(
+      () => container.querySelector('[data-testid="tool-trace"]'),
+      'Expected real tool_trace in Agent Activity',
+    );
+    assert.match(
+      container.querySelector('[data-testid="tool-trace"]').textContent,
+      /github\.get_issue/,
+    );
+    assert.match(
+      container.querySelector('[data-testid="activity-self-check"]').textContent,
+      /Filtered 2 label\(s\) already on issue #2/,
+    );
+
+    await clickNav(container, 'approval');
+    await waitFor(
+      () => container.querySelector('[data-testid="approval-self-check"]'),
+      'Expected self-check verification card in Approval Center',
+    );
+    assert.match(
+      container.querySelector('[data-testid="approval-self-check"]').textContent,
+      /Filtered already-applied label\(s\): bug, crash/,
+    );
+  } finally {
+    await cleanup(root);
+  }
+});
+
+test('shows actionable error and queue recovery for invalid issue lookup (#999)', async () => {
+  installFetch(
+    liveRouter({
+      triageStatus: 404,
+      triageError: 'GitHub API error: Not Found',
+    }),
+  );
+  const { container, root } = await renderApp();
+
+  try {
+    await waitFor(
+      () => container.textContent.includes(LIVE_ISSUES[0].title),
+      'Expected live issues',
+    );
+    await clickNav(container, 'queue');
+    await waitFor(
+      () => container.querySelector('#manual-issue-number'),
+      'Expected manual issue input',
+    );
+    await act(async () => {
+      setInputValue(dom.window, container.querySelector('#manual-issue-number'), '999');
+    });
+    await act(async () => {
+      container.querySelector('.manual-issue button[type="submit"]').click();
+    });
+    await waitFor(
+      () => container.querySelector('[data-action="run-triage"]'),
+      'Expected manual issue #999 to open in workspace',
+    );
+    await act(async () => {
+      container.querySelector('[data-action="run-triage"]').click();
+    });
+    await waitFor(
+      () => container.querySelector('[data-testid="workspace-failed"]'),
+      'Expected actionable failure banner for #999',
+    );
+    assert.match(
+      container.querySelector('[data-testid="workspace-failed"]').textContent,
+      /GitHub API error: Not Found/,
+    );
+    assert.ok(container.querySelector('[data-action="retry-triage"]'));
+    assert.ok(container.querySelector('[data-action="clear-failed-issue"]'));
   } finally {
     await cleanup(root);
   }

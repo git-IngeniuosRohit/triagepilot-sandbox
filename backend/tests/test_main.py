@@ -1381,3 +1381,123 @@ def test_render_external_hostname_is_allowed_and_malicious_hosts_rejected(monkey
 
     rejected = render_client.get("/api/health", headers={"Host": "evil.example"})
     assert rejected.status_code == 400
+
+
+def test_self_check_filters_existing_labels_and_self_duplicates():
+    checked = main._self_check_triage_result(
+        {
+            **triage_payload(),
+            "labels": ["Bug", "crash", "duplicate", "needs-triage"],
+            "duplicate_candidates": [
+                {"number": 2, "title": "Same issue", "reason": "Self reference"},
+                {"number": 1, "title": "Earlier issue", "reason": "Related crash"},
+            ],
+        },
+        issue_number=2,
+        existing_issue_labels=["bug", "crash"],
+        repo_labels=["bug", "crash", "duplicate"],
+        repo_labels_fetched=True,
+    )
+
+    assert checked["labels"] == ["duplicate", "needs-triage"]
+    assert checked["already_applied_labels"] == ["Bug", "crash"]
+    assert checked["duplicate_candidates"] == [
+        {"number": 1, "title": "Earlier issue", "reason": "Related crash"}
+    ]
+    assert checked["self_check"]["passed"] is False
+    assert checked["self_check"]["removed_existing_labels"] == ["Bug", "crash"]
+    assert checked["self_check"]["removed_self_duplicate"] is True
+    assert checked["self_check"]["new_repo_labels"] == ["needs-triage"]
+    assert checked["self_check"]["notes"]
+
+
+def test_triage_fetches_labels_and_comments_and_emits_tool_trace(monkeypatch):
+    class ContextAsyncClient(RecordingAsyncClient):
+        async def get(self, url, headers=None, params=None):
+            self.get_calls.append({"url": url, "headers": headers, "params": params})
+            if url.endswith("/issues/2"):
+                return FakeResponse(
+                    {
+                        "title": "Crash while processing large PDF",
+                        "body": "Fails above 40MB.",
+                        "labels": [{"name": "bug"}, {"name": "crash"}],
+                    }
+                )
+            if url.endswith("/labels"):
+                return FakeResponse([{"name": "bug"}, {"name": "crash"}, {"name": "duplicate"}])
+            if url.endswith("/issues/2/comments"):
+                return FakeResponse(
+                    [{"user": {"login": "octocat"}, "body": "Confirmed on macOS 15."}]
+                )
+            return FakeResponse([{"number": 1, "title": "Earlier PDF crash"}])
+
+    RecordingAsyncClient.instances.clear()
+    monkeypatch.setattr(main.httpx, "AsyncClient", ContextAsyncClient)
+    monkeypatch.setenv("GITHUB_REPO", "test-owner/test-repo")
+    _, interactions = install_fake_genai(
+        monkeypatch,
+        [
+            fake_interaction(
+                {
+                    **triage_payload(),
+                    "labels": ["bug", "crash", "duplicate"],
+                    "duplicate_candidates": [
+                        {"number": 2, "title": "Self", "reason": "Self match"},
+                        {"number": 1, "title": "Earlier PDF crash", "reason": "Shared crash"},
+                    ],
+                }
+            )
+        ],
+    )
+
+    response = api_client.post("/api/triage", json={"issue_number": 2})
+
+    assert response.status_code == 200
+    data = response.json()
+    assert data["labels"] == ["duplicate"]
+    assert data["already_applied_labels"] == ["bug", "crash"]
+    assert [d["number"] for d in data["duplicate_candidates"]] == [1]
+    assert data["self_check"]["removed_self_duplicate"] is True
+    assert "Confirmed on macOS 15." in interactions.calls[0]["input"]
+    trace_tools = [entry["tool"] for entry in data["tool_trace"]]
+    assert trace_tools == [
+        "github.get_issue",
+        "github.list_recent_issues",
+        "github.list_repo_labels",
+        "github.list_issue_comments",
+        "gemini.interactions.create",
+        "triage.self_check",
+    ]
+    assert all(entry["status"] == "ok" for entry in data["tool_trace"])
+
+
+def test_triage_degrades_gracefully_when_labels_and_comments_fail(monkeypatch):
+    class PartialFailureAsyncClient(RecordingAsyncClient):
+        async def get(self, url, headers=None, params=None):
+            self.get_calls.append({"url": url, "headers": headers, "params": params})
+            if url.endswith("/issues/2"):
+                return FakeResponse(
+                    {"title": "PDF crash", "body": "Body", "labels": [{"name": "bug"}]}
+                )
+            if url.endswith("/labels") or url.endswith("/comments"):
+                return FakeResponse(status_code=503, text="Upstream error")
+            return FakeResponse([])
+
+    RecordingAsyncClient.instances.clear()
+    monkeypatch.setattr(main.httpx, "AsyncClient", PartialFailureAsyncClient)
+    monkeypatch.setenv("GITHUB_REPO", "test-owner/test-repo")
+    install_fake_genai(
+        monkeypatch,
+        [fake_interaction({**triage_payload(), "labels": ["bug", "enhancement"]})],
+    )
+
+    response = api_client.post("/api/triage", json={"issue_number": 2})
+
+    assert response.status_code == 200
+    data = response.json()
+    assert data["labels"] == ["enhancement"]
+    assert data["already_applied_labels"] == ["bug"]
+    by_tool = {entry["tool"]: entry for entry in data["tool_trace"]}
+    assert by_tool["github.list_repo_labels"]["status"] == "degraded"
+    assert by_tool["github.list_issue_comments"]["status"] == "degraded"
+    assert by_tool["triage.self_check"]["status"] == "ok"
