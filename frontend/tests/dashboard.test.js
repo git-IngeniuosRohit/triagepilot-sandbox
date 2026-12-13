@@ -178,3 +178,71 @@ test('failed timeline uses the real error instead of fabricated stages', () => {
   assert.match(steps[1].detail, /rate limit/);
   assert.ok(!steps.some((step) => step.label === 'Gemini response received'));
 });
+
+test('activity timeline maps real execution_trace events and unavailable duplicate search honestly', () => {
+  const traced = buildActivitySteps(
+    { status: 'completed', issueNumber: 2, startedAt: '2026-12-13T12:00:00Z', error: '' },
+    run({
+      result: {
+        ...run().result,
+        duplicate_search: {
+          status: 'unavailable',
+          message: 'Duplicate checking could not be completed because GitHub was unavailable.',
+          candidates_checked: 0,
+        },
+        execution_trace: [
+          {
+            step_id: 'retrieve_issue',
+            tool_name: 'GitHub REST API',
+            action: 'Retrieve GitHub issue #2',
+            reason: 'Retrieve authoritative metadata.',
+            status: 'completed',
+            started_at: '2026-12-13T12:00:00Z',
+            completed_at: '2026-12-13T12:00:00.120Z',
+            duration_ms: 120,
+            safe_result_summary: 'Retrieved issue #2.',
+            safe_error_category: null,
+          },
+          {
+            step_id: 'retrieve_related_issues',
+            tool_name: 'GitHub REST API',
+            action: 'Retrieve related issues for duplicate search',
+            reason: 'Collect nearby issues.',
+            status: 'failed',
+            started_at: '2026-12-13T12:00:00.120Z',
+            completed_at: '2026-12-13T12:00:00.320Z',
+            duration_ms: 200,
+            safe_result_summary:
+              'Duplicate checking could not be completed because GitHub was unavailable.',
+            safe_error_category: 'github_unavailable',
+          },
+        ],
+      },
+    }),
+  );
+
+  assert.equal(traced.length, 2);
+  assert.equal(traced[0].toolName, 'GitHub REST API');
+  assert.equal(traced[0].durationMs, 120);
+  assert.equal(traced[0].state, 'done');
+  assert.equal(traced[1].state, 'error');
+  assert.equal(traced[1].errorCategory, 'github_unavailable');
+  assert.match(traced[1].detail, /Duplicate checking could not be completed/);
+
+  const legacyUnavailable = buildActivitySteps(
+    { status: 'completed', issueNumber: 2, startedAt: '2026-12-13T12:00:00Z', error: '' },
+    run({
+      result: {
+        ...run().result,
+        duplicate_candidates: [],
+        duplicate_search: {
+          status: 'unavailable',
+          message: 'Duplicate checking could not be completed because GitHub was unavailable.',
+          candidates_checked: 0,
+        },
+      },
+    }),
+  );
+  assert.equal(legacyUnavailable[2].label, 'Duplicate search unavailable');
+  assert.equal(legacyUnavailable[2].state, 'error');
+});

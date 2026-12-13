@@ -366,7 +366,19 @@ export default function ApprovalCenter({
                   </div>
                 ) : null}
 
-                {selectedRun.result.duplicate_candidates.length ? (
+                {selectedRun.result.duplicate_search?.status === 'unavailable' ? (
+                  <div className="inline-alert inline-alert--warning">
+                    <Icon name="alert" size={16} />
+                    <div>
+                      <strong>Duplicate search unavailable.</strong>
+                      <span>
+                        {' '}
+                        {selectedRun.result.duplicate_search.message ||
+                          'Duplicate checking could not be completed because GitHub was unavailable.'}
+                      </span>
+                    </div>
+                  </div>
+                ) : selectedRun.result.duplicate_candidates.length ? (
                   <div className="inline-alert inline-alert--note">
                     <Icon name="alert" size={16} />
                     <div>

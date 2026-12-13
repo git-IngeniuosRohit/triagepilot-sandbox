@@ -4,10 +4,11 @@ import {
   formatClock,
   formatDuration,
   formatRelativeTime,
+  PLANNED_EXECUTION_STEPS,
   pluralize,
 } from '../lib/dashboard';
 import { failureCategoryLabel, runProviderInfo } from '../lib/providers';
-import { parseLabelsInput } from '../lib/triageResult';
+import { DEFAULT_AGENT_INSTRUCTION, parseLabelsInput } from '../lib/triageResult';
 import ActivityTimeline from './ActivityTimeline';
 import ProviderHealthPanel from './ProviderHealthPanel';
 import {
@@ -20,6 +21,11 @@ import {
 } from './ui';
 
 const PROMPT_PRESETS = [
+  {
+    id: 'default',
+    label: 'Default prompt',
+    text: DEFAULT_AGENT_INSTRUCTION,
+  },
   {
     id: 'impact',
     label: 'Explain impact',
@@ -104,6 +110,71 @@ function ElapsedTime({ startedAt }) {
   return <span className="live-clock">{formatDuration(elapsed)}</span>;
 }
 
+function planStepStatus(stepId, status, executionTrace) {
+  if (status === 'running') {
+    return stepId === 'retrieve_issue' ? 'in_progress' : 'pending';
+  }
+  if (status === 'completed' && Array.isArray(executionTrace) && executionTrace.length > 0) {
+    const match = executionTrace.find((item) => item.step_id === stepId);
+    if (match) {
+      return match.status;
+    }
+    if (stepId === 'ai_backup') {
+      return 'skipped';
+    }
+    return 'pending';
+  }
+  if (status === 'failed') {
+    return stepId === 'retrieve_issue' ? 'failed' : 'pending';
+  }
+  return 'planned';
+}
+
+function planStatusLabel(stepStatus) {
+  if (stepStatus === 'completed') return 'Completed';
+  if (stepStatus === 'failed') return 'Failed';
+  if (stepStatus === 'partial') return 'Partial';
+  if (stepStatus === 'in_progress') return 'In flight';
+  if (stepStatus === 'pending') return 'Pending';
+  if (stepStatus === 'skipped') return 'Not needed';
+  return 'Planned';
+}
+
+function StagePlanGrid({ status, executionTrace }) {
+  return (
+    <div className="stage-plan" data-testid="stage-execution-plan">
+      <div className="stage-plan__header">
+        <span className="eyebrow">
+          {status === 'running' ? 'Execution plan (request in flight)' : '6-step execution plan'}
+        </span>
+        <span className="execution-plan__tag">
+          {status === 'running' ? 'Awaiting backend' : 'Planned steps'}
+        </span>
+      </div>
+      <ol className="stage-plan__grid">
+        {PLANNED_EXECUTION_STEPS.map((step) => {
+          const stepStatus = planStepStatus(step.stepId, status, executionTrace);
+          return (
+            <li
+              key={step.stepId}
+              className={`stage-plan__card stage-plan__card--${stepStatus}`}
+            >
+              <div className="stage-plan__card-top">
+                <strong>{step.title}</strong>
+                <span className={`stage-plan__pill stage-plan__pill--${stepStatus}`}>
+                  {planStatusLabel(stepStatus)}
+                </span>
+              </div>
+              <span className="stage-plan__tool">Tool: {step.toolName}</span>
+              <p className="stage-plan__purpose">{step.purpose}</p>
+            </li>
+          );
+        })}
+      </ol>
+    </div>
+  );
+}
+
 function WorkspaceIdle({ issue }) {
   return (
     <div className="investigation-idle">
@@ -111,15 +182,10 @@ function WorkspaceIdle({ issue }) {
       <span className="eyebrow">Agent standing by</span>
       <h3>Mission ready for issue #{issue.number}.</h3>
       <p>
-        Write an instruction in the command panel, then dispatch a read-only investigation.
-        TriagePilot retrieves the live issue, requests structured Gemini triage, checks
-        duplicate candidates, and prepares an editable proposal.
+        Review or customize the default natural-language instruction in the command panel,
+        inspect the 6-step plan below, and dispatch a read-only investigation.
       </p>
-      <div className="mission-steps" aria-label="Investigation lifecycle">
-        <span><Icon name="github" size={14} /> Fetch issue</span>
-        <span><Icon name="sparkles" size={14} /> Primary → backup Gemini</span>
-        <span><Icon name="shield" size={14} /> Human approval</span>
-      </div>
+      <StagePlanGrid status="idle" executionTrace={null} />
       <p className="scope-note">
         No GitHub write occurs during investigation. Nothing is posted until you confirm
         the exact payload in Approval Center.
@@ -135,8 +201,8 @@ function WorkspaceRunning({ issue, startedAt }) {
       <span className="eyebrow">Investigation in progress</span>
       <h3>Analyzing issue #{issue.number}</h3>
       <p>
-        The request is in flight. TriagePilot tries Primary Gemini first and only calls
-        the independent backup project after a recoverable failure.
+        The request is in flight. TriagePilot executes the planned steps on the backend and
+        records actual timestamps and durations once the response arrives.
       </p>
       <div className="request-chip">
         <Icon name="terminal" size={14} />
@@ -151,9 +217,10 @@ function WorkspaceRunning({ issue, startedAt }) {
       <div className="indeterminate" aria-hidden="true">
         <span />
       </div>
+      <StagePlanGrid status="running" executionTrace={null} />
       <p className="scope-note">
-        Only real request events are shown. The API does not expose internal progress
-        stages, so no percentage is invented.
+        Only real request events are shown. Internal steps remain pending until the backend
+        returns its execution trace.
       </p>
     </div>
   );
@@ -254,6 +321,20 @@ function EvidencePanel({ run }) {
               : 'No duplicate candidates returned'}
           </dd>
         </div>
+        {result.duplicate_search ? (
+          <div>
+            <dt>Duplicate search</dt>
+            <dd>
+              {result.duplicate_search.status} — {result.duplicate_search.message}
+            </dd>
+          </div>
+        ) : null}
+        {Array.isArray(result.execution_trace) && result.execution_trace.length > 0 ? (
+          <div>
+            <dt>Execution events</dt>
+            <dd>{result.execution_trace.length} recorded backend events</dd>
+          </div>
+        ) : null}
         {result.primary_failure ? (
           <div>
             <dt>Primary failure</dt>
@@ -282,6 +363,12 @@ function WorkspaceResult({ run, issue, repo, onUpdateDraft, onNavigate, onRunTri
   const duplicates = Array.isArray(result.duplicate_candidates)
     ? result.duplicate_candidates
     : [];
+  const duplicateSearch =
+    result.duplicate_search && typeof result.duplicate_search === 'object'
+      ? result.duplicate_search
+      : null;
+  const duplicateUnavailable = duplicateSearch?.status === 'unavailable';
+  const duplicatePartial = duplicateSearch?.status === 'partial';
   const labels = parseLabelsInput(run.draft.labelsText);
   const isApplying = run.approval.status === 'applying';
   const isApplied = run.approval.status === 'applied';
@@ -346,8 +433,10 @@ function WorkspaceResult({ run, issue, repo, onUpdateDraft, onNavigate, onRunTri
         </div>
         <div className="result-vital">
           <span className="micro-label">Duplicate candidates</span>
-          <strong>{duplicates.length}</strong>
-          <span className="result-vital__sub">Advisory only</span>
+          <strong>{duplicateUnavailable ? 'Unavailable' : duplicates.length}</strong>
+          <span className="result-vital__sub">
+            {duplicateUnavailable ? 'GitHub search failed' : 'Advisory only'}
+          </span>
         </div>
         <div className="result-vital">
           <span className="micro-label">Completed</span>
@@ -438,46 +527,72 @@ function WorkspaceResult({ run, issue, repo, onUpdateDraft, onNavigate, onRunTri
               <span className="eyebrow">Related reports</span>
               <h4 id="workspace-duplicates-title">Duplicate candidates</h4>
             </div>
-            <span className="panel-count">{duplicates.length} flagged</span>
+            <span className="panel-count">
+              {duplicateUnavailable ? 'unavailable' : `${duplicates.length} flagged`}
+            </span>
           </div>
 
-          {duplicates.length === 0 ? (
-            <p className="empty-copy">No duplicate candidates were returned for this issue.</p>
+          {duplicateUnavailable ? (
+            <div className="callout callout--warning" role="status" data-testid="duplicate-search-unavailable">
+              <Icon name="alert" size={16} />
+              <div>
+                <strong>Duplicate search unavailable.</strong>{' '}
+                <span>
+                  {duplicateSearch.message ||
+                    'Duplicate checking could not be completed because GitHub was unavailable.'}
+                </span>
+              </div>
+            </div>
           ) : (
-            <ul className="duplicate-list">
-              {duplicates.map((duplicate) => {
-                const url = issueUrlFor(repo, duplicate.number);
-                return (
-                  <li key={`${duplicate.number}-${duplicate.title}`} className="duplicate-item">
-                    <div className="duplicate-item__topline">
-                      <span className="issue-number">#{duplicate.number}</span>
-                      <strong>{duplicate.title}</strong>
-                      {url ? (
-                        <a
-                          href={url}
-                          target="_blank"
-                          rel="noreferrer"
-                          className="icon-button icon-button--tiny"
-                          aria-label={`Open duplicate candidate #${duplicate.number} on GitHub`}
-                        >
-                          <Icon name="external" size={14} />
-                        </a>
-                      ) : null}
-                    </div>
-                    <p className="duplicate-reason">
-                      <span>Why flagged</span>
-                      {duplicate.reason}
-                    </p>
-                  </li>
-                );
-              })}
-            </ul>
+            <>
+              {duplicatePartial ? (
+                <div className="callout callout--warning" role="status" data-testid="duplicate-search-partial">
+                  <Icon name="alert" size={16} />
+                  <div>
+                    <strong>Duplicate search partial.</strong>{' '}
+                    <span>{duplicateSearch.message}</span>
+                  </div>
+                </div>
+              ) : null}
+              {duplicates.length === 0 ? (
+                <p className="empty-copy">No duplicate candidates were returned for this issue.</p>
+              ) : (
+                <ul className="duplicate-list">
+                  {duplicates.map((duplicate) => {
+                    const url = issueUrlFor(repo, duplicate.number);
+                    return (
+                      <li key={`${duplicate.number}-${duplicate.title}`} className="duplicate-item">
+                        <div className="duplicate-item__topline">
+                          <span className="issue-number">#{duplicate.number}</span>
+                          <strong>{duplicate.title}</strong>
+                          {url ? (
+                            <a
+                              href={url}
+                              target="_blank"
+                              rel="noreferrer"
+                              className="icon-button icon-button--tiny"
+                              aria-label={`Open duplicate candidate #${duplicate.number} on GitHub`}
+                            >
+                              <Icon name="external" size={14} />
+                            </a>
+                          ) : null}
+                        </div>
+                        <p className="duplicate-reason">
+                          <span>Why flagged</span>
+                          {duplicate.reason}
+                        </p>
+                      </li>
+                    );
+                  })}
+                </ul>
+              )}
+              {duplicates.length > 0 ? (
+                <p className="warning-note">
+                  Duplicate candidates are advisory and are not automatically marked or closed.
+                </p>
+              ) : null}
+            </>
           )}
-          {duplicates.length > 0 ? (
-            <p className="warning-note">
-              Duplicate candidates are advisory and are not automatically marked or closed.
-            </p>
-          ) : null}
         </section>
 
         <section
@@ -542,7 +657,7 @@ function WorkspaceResult({ run, issue, repo, onUpdateDraft, onNavigate, onRunTri
   );
 }
 
-function ExecutionPlan({ issue, instruction, preferences }) {
+function ExecutionPlan({ issue, instruction, preferences, status, executionTrace }) {
   const trimmed = typeof instruction === 'string' ? instruction.trim() : '';
   const tone = preferences?.replyTone && preferences.replyTone !== 'balanced'
     ? preferences.replyTone
@@ -552,38 +667,33 @@ function ExecutionPlan({ issue, instruction, preferences }) {
   return (
     <div className="execution-plan" data-testid="execution-plan">
       <div className="execution-plan__header">
-        <span className="eyebrow">Pre-dispatch plan</span>
-        <span className="execution-plan__tag">4 real steps</span>
+        <span className="eyebrow">Execution plan</span>
+        <span className="execution-plan__tag">6 real steps</span>
       </div>
       <ol className="execution-plan__list">
-        <li>
-          <strong>1. Fetch GitHub context</strong>
-          <span>
-            Read issue #{issue.number}, recent comments, nearby issues, and repository labels so
-            triage grounds duplicates and skips already-applied labels.
-          </span>
-        </li>
-        <li>
-          <strong>2. Structured Gemini triage</strong>
-          <span>
-            {trimmed
-              ? `Apply instruction: "${trimmed.slice(0, 90)}${trimmed.length > 90 ? '…' : ''}"`
-              : 'Run Primary Gemini (with single-hop Backup failover) for severity, labels, duplicates, and reply draft.'}
-            {tone ? ` Tone preference: ${tone}.` : ''}
-            {suffix ? ` Saved guidance: "${suffix.slice(0, 60)}${suffix.length > 60 ? '…' : ''}"` : ''}
-          </span>
-        </li>
-        <li>
-          <strong>3. Deterministic self-check</strong>
-          <span>
-            Filter redundant labels already on #{issue.number}, remove self-referential duplicates,
-            and flag net-new repository labels.
-          </span>
-        </li>
-        <li>
-          <strong>4. Human approval gate</strong>
-          <span>Review and edit exact labels and reply; no GitHub write runs until confirmed.</span>
-        </li>
+        {PLANNED_EXECUTION_STEPS.map((step) => {
+          const stepStatus = planStepStatus(step.stepId, status, executionTrace);
+          let detail = step.purpose;
+          if (step.stepId === 'retrieve_issue') {
+            detail = `Retrieve issue #${issue.number} title, body, labels, and metadata.`;
+          } else if (step.stepId === 'ai_primary' && trimmed) {
+            detail = `Apply request: "${trimmed.slice(0, 88)}${trimmed.length > 88 ? '…' : ''}"${
+              tone ? ` (Tone: ${tone})` : ''
+            }${suffix ? ` + saved guidance` : ''}`;
+          }
+          return (
+            <li key={step.stepId}>
+              <div className="execution-plan__row">
+                <strong>{step.title}</strong>
+                <span className={`stage-plan__pill stage-plan__pill--${stepStatus}`}>
+                  {planStatusLabel(stepStatus)}
+                </span>
+              </div>
+              <span className="execution-plan__tool">Tool: {step.toolName}</span>
+              <span>{detail}</span>
+            </li>
+          );
+        })}
       </ol>
     </div>
   );
@@ -594,6 +704,8 @@ function IssueBrief({
   repo,
   instruction,
   preferences,
+  status,
+  executionTrace,
   onUpdatePreferences,
   onInstructionChange,
   onRunTriage,
@@ -699,16 +811,16 @@ function IssueBrief({
         </div>
         <label className="field-label" htmlFor="agent-instruction">
           What should the agent focus on?
-          <span>Optional. Max 2,000 characters; guides the investigation without changing target issue.</span>
+          <span>Editable default natural-language request (max 2,000 chars); issue #{issue.number} stays the target.</span>
         </label>
         <textarea
           id="agent-instruction"
           className="text-area command-panel__input"
-          rows={3}
+          rows={4}
           maxLength={2000}
           value={instruction}
           onChange={(event) => onInstructionChange(event.target.value)}
-          placeholder="e.g. Triage this issue, explain the likely impact, and draft a concise maintainer reply."
+          placeholder={DEFAULT_AGENT_INSTRUCTION}
           disabled={running}
         />
         <div className="prompt-chips" aria-label="Instruction presets">
@@ -744,7 +856,13 @@ function IssueBrief({
             </select>
           </div>
         ) : null}
-        <ExecutionPlan issue={issue} instruction={instruction} preferences={preferences} />
+        <ExecutionPlan
+          issue={issue}
+          instruction={instruction}
+          preferences={preferences}
+          status={status}
+          executionTrace={executionTrace}
+        />
         <button
           type="button"
           className="button button--primary button--lg button--full command-panel__run"
@@ -852,14 +970,14 @@ export default function AgentWorkspace({
   onUpdateDraft,
   onNavigate,
 }) {
-  const [instruction, setInstruction] = useState('');
+  const [instruction, setInstruction] = useState(DEFAULT_AGENT_INSTRUCTION);
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [briefCollapsed, setBriefCollapsed] = useState(false);
   const [railCollapsed, setRailCollapsed] = useState(false);
   const state = agentState(investigation, activeRun);
 
   useEffect(() => {
-    setInstruction('');
+    setInstruction(DEFAULT_AGENT_INSTRUCTION);
     setDrawerOpen(false);
   }, [selectedIssue?.number]);
 
@@ -894,6 +1012,8 @@ export default function AgentWorkspace({
           repo={repo}
           instruction={instruction}
           preferences={preferences}
+          status={status}
+          executionTrace={showResult ? activeRun.result?.execution_trace : null}
           onUpdatePreferences={onUpdatePreferences}
           onInstructionChange={setInstruction}
           onRunTriage={() => onRunTriage(instruction)}

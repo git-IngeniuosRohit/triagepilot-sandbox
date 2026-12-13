@@ -35,6 +35,7 @@ const vite = await createServer({
 });
 
 const { default: App } = await vite.ssrLoadModule('/src/App.jsx');
+const { DEFAULT_AGENT_INSTRUCTION } = await vite.ssrLoadModule('/src/lib/triageResult.js');
 const React = await import('react');
 const { createRoot } = await import('react-dom/client');
 const { act, createElement } = React;
@@ -472,7 +473,10 @@ test('falls back to clearly labelled demo issues when the live feed fails', asyn
     assert.equal(replyInput.disabled, false, 'Fallback results remain editable');
 
     const triageCall = fetchCalls.find((call) => call.url === '/api/triage');
-    assert.deepEqual(JSON.parse(triageCall.options.body), { issue_number: 1 });
+    assert.deepEqual(JSON.parse(triageCall.options.body), {
+      issue_number: 1,
+      instruction: DEFAULT_AGENT_INSTRUCTION,
+    });
   } finally {
     await cleanup(root);
   }
@@ -851,8 +855,8 @@ test('persists run history and reply-tone preferences in localStorage and clears
 
     const plan = firstRender.container.querySelector('[data-testid="execution-plan"]');
     assert.ok(plan, 'Expected pre-dispatch execution plan');
-    assert.match(plan.textContent, /Fetch GitHub context/);
-    assert.match(plan.textContent, /Deterministic self-check/);
+    assert.match(plan.textContent, /STEP 1 — Retrieve GitHub issue/);
+    assert.match(plan.textContent, /STEP 5 — Validate the result/);
 
     await act(async () => {
       const select = firstRender.container.querySelector('#reply-tone-pref');
@@ -1019,6 +1023,151 @@ test('shows actionable error and queue recovery for invalid issue lookup (#999)'
     );
     assert.ok(container.querySelector('[data-action="retry-triage"]'));
     assert.ok(container.querySelector('[data-action="clear-failed-issue"]'));
+  } finally {
+    await cleanup(root);
+  }
+});
+
+test('shows 6-step planned execution before start, stays honest while running, and renders execution_trace + unavailable duplicate search', async () => {
+  let resolveTriage;
+  const deferredTriage = new Promise((resolve) => {
+    resolveTriage = resolve;
+  });
+
+  installFetch((url) => {
+    if (url === '/api/health') return jsonResponse({ status: 'ok', repo: REPO });
+    if (url === '/api/issues') return jsonResponse({ repo: REPO, issues: LIVE_ISSUES });
+    if (url === '/api/triage') return deferredTriage;
+    throw new Error(`Unexpected fetch: ${url}`);
+  });
+
+  const { container, root } = await renderApp();
+
+  try {
+    await waitFor(
+      () => container.textContent.includes(LIVE_ISSUES[0].title),
+      'Expected live issues',
+    );
+    await clickNav(container, 'queue');
+    await waitFor(
+      () => container.querySelector('button[data-issue-number="2"]'),
+      'Expected issue #2 in queue',
+    );
+    await act(async () => {
+      container.querySelector('button[data-issue-number="2"]').click();
+    });
+    await waitFor(
+      () => container.querySelector('[data-testid="stage-execution-plan"]'),
+      'Expected 6-step planned execution board before starting',
+    );
+
+    const idleStagePlan = container.querySelector('[data-testid="stage-execution-plan"]');
+    assert.equal(
+      idleStagePlan.querySelectorAll('.stage-plan__card').length,
+      6,
+      'Expected all 6 planned steps before dispatch',
+    );
+    assert.equal(
+      idleStagePlan.querySelectorAll('.stage-plan__pill--completed').length,
+      0,
+      'No planned step may appear completed before execution starts',
+    );
+    assert.equal(
+      container.querySelector('#agent-instruction').value,
+      DEFAULT_AGENT_INSTRUCTION,
+      'Expected editable default natural-language instruction',
+    );
+
+    await act(async () => {
+      container.querySelector('[data-action="run-triage"]').click();
+    });
+    await waitFor(
+      () => container.querySelector('.investigation-running'),
+      'Expected running state while triage is in flight',
+    );
+    const runningPlan = container.querySelector('.investigation-running [data-testid="stage-execution-plan"]');
+    assert.ok(runningPlan, 'Expected execution plan visible while running');
+    assert.equal(
+      runningPlan.querySelectorAll('.stage-plan__pill--completed').length,
+      0,
+      'Must not fabricate completed internal steps while request is in flight',
+    );
+
+    resolveTriage(
+      jsonResponse({
+        ...TRIAGE_RESULT,
+        duplicate_candidates: [],
+        duplicate_search: {
+          status: 'unavailable',
+          message: 'Duplicate checking could not be completed because GitHub was unavailable.',
+          candidates_checked: 0,
+        },
+        execution_trace: [
+          {
+            step_id: 'retrieve_issue',
+            tool_name: 'GitHub REST API',
+            action: 'Retrieve GitHub issue #2',
+            reason: 'Retrieve authoritative metadata.',
+            status: 'completed',
+            started_at: '2026-12-13T12:00:00Z',
+            completed_at: '2026-12-13T12:00:00.150Z',
+            duration_ms: 150,
+            safe_result_summary: 'Retrieved issue #2.',
+            safe_error_category: null,
+          },
+          {
+            step_id: 'retrieve_related_issues',
+            tool_name: 'GitHub REST API',
+            action: 'Retrieve related issues for duplicate search',
+            reason: 'Collect nearby issues.',
+            status: 'failed',
+            started_at: '2026-12-13T12:00:00.150Z',
+            completed_at: '2026-12-13T12:00:00.400Z',
+            duration_ms: 250,
+            safe_result_summary:
+              'Duplicate checking could not be completed because GitHub was unavailable.',
+            safe_error_category: 'github_unavailable',
+          },
+          {
+            step_id: 'ai_primary',
+            tool_name: 'Gemini Interactions API',
+            action: 'Run AI investigation on primary Gemini provider',
+            reason: 'Summarize and triage.',
+            status: 'completed',
+            started_at: '2026-12-13T12:00:00.400Z',
+            completed_at: '2026-12-13T12:00:02.400Z',
+            duration_ms: 2000,
+            safe_result_summary: 'Primary Gemini returned structured triage.',
+            safe_error_category: null,
+          },
+        ],
+      }),
+    );
+
+    await waitFor(
+      () => container.querySelector('[data-testid="duplicate-search-unavailable"]'),
+      'Expected unavailable duplicate search banner in Agent Workspace',
+    );
+    assert.match(
+      container.querySelector('[data-testid="duplicate-search-unavailable"]').textContent,
+      /Duplicate checking could not be completed because GitHub was unavailable\./,
+    );
+    assert.equal(
+      container.textContent.includes('No duplicate candidates were returned for this issue.'),
+      false,
+      'Failed duplicate search must not look like zero matches',
+    );
+
+    await clickNav(container, 'activity');
+    await waitFor(
+      () => container.querySelector('[data-testid="tool-trace"]'),
+      'Expected real execution_trace in Agent Activity',
+    );
+    const traceText = container.querySelector('[data-testid="tool-trace"]').textContent;
+    assert.match(traceText, /GitHub REST API/);
+    assert.match(traceText, /Gemini Interactions API/);
+    assert.match(traceText, /2\.0s/);
+    assert.ok(container.querySelector('[data-testid="activity-duplicate-warning"]'));
   } finally {
     await cleanup(root);
   }

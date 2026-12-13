@@ -26,7 +26,12 @@ import {
   saveStoredPreferences,
   saveStoredRuns,
 } from './lib/storage';
-import { buildApprovalPayload, normalizeLabels, normalizeTriageResponse } from './lib/triageResult';
+import {
+  buildApprovalPayload,
+  DEFAULT_AGENT_INSTRUCTION,
+  normalizeLabels,
+  normalizeTriageResponse,
+} from './lib/triageResult';
 import { applyTriageOutcome, normalizeProviderHealth } from './lib/providers';
 import { viewMeta } from './lib/navigation';
 
@@ -449,9 +454,11 @@ export default function App() {
       return;
     }
 
-    // Overview and history pass the click event here; only trust a string.
+    // Overview and history pass the click event here; fall back to the default prompt.
     const baseInstruction =
-      typeof instruction === 'string' ? instruction.trim() : '';
+      typeof instruction === 'string'
+        ? instruction.trim()
+        : DEFAULT_AGENT_INSTRUCTION;
     const toneGuidance =
       preferences.replyTone && preferences.replyTone !== 'balanced'
         ? `Use a ${preferences.replyTone} maintainer reply tone.`

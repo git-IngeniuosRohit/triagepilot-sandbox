@@ -1689,3 +1689,166 @@
   font-size: 10.5px;
   line-height: 1.55;
 }
+
+/* ---------- 6-step execution plan grid & timeline metadata ---------- */
+
+.execution-plan__row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.execution-plan__tool {
+  color: var(--accent) !important;
+  font-family: var(--font-mono);
+  font-size: 8.5px !important;
+}
+
+.stage-plan {
+  width: 100%;
+  margin-top: 20px;
+  padding: 15px 16px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: rgba(3, 8, 14, 0.34);
+  text-align: left;
+}
+
+.stage-plan__header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 12px;
+}
+
+.stage-plan__grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 9px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.stage-plan__card {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 10px 11px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: rgba(10, 18, 28, 0.55);
+}
+
+.stage-plan__card--in_progress {
+  border-color: var(--border-accent);
+  background: rgba(94, 234, 212, 0.05);
+}
+
+.stage-plan__card-top {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.stage-plan__card-top strong {
+  color: var(--text-soft);
+  font-size: 10.5px;
+  font-weight: 620;
+  line-height: 1.35;
+}
+
+.stage-plan__pill {
+  flex: none;
+  padding: 1px 6px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  color: var(--muted);
+  font-size: 8px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+}
+
+.stage-plan__pill--completed {
+  border-color: rgba(52, 211, 153, 0.24);
+  background: rgba(52, 211, 153, 0.08);
+  color: #86efac;
+}
+
+.stage-plan__pill--failed {
+  border-color: rgba(251, 113, 133, 0.24);
+  background: rgba(251, 113, 133, 0.08);
+  color: #fda4af;
+}
+
+.stage-plan__pill--partial {
+  border-color: rgba(251, 191, 36, 0.24);
+  background: rgba(251, 191, 36, 0.08);
+  color: #fcd34d;
+}
+
+.stage-plan__pill--in_progress {
+  border-color: var(--border-accent);
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.stage-plan__tool {
+  color: var(--accent);
+  font-family: var(--font-mono);
+  font-size: 8.5px;
+}
+
+.stage-plan__purpose {
+  margin: 0 !important;
+  max-width: none !important;
+  color: var(--muted) !important;
+  font-size: 10px !important;
+  line-height: 1.45 !important;
+}
+
+.activity-planned-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.activity-step__timing {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.activity-step__tool,
+.activity-step__duration {
+  padding: 1px 6px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: rgba(148, 163, 184, 0.04);
+  color: var(--muted-strong);
+  font-family: var(--font-mono);
+  font-size: 8.5px;
+}
+
+.activity-step__reason {
+  margin: 3px 0 0;
+  color: var(--text-soft);
+  font-size: 10px;
+}
+
+.activity-step__category {
+  margin: 4px 0 0;
+  color: #fda4af;
+  font-size: 9.5px;
+}
+
+@media (max-width: 760px) {
+  .stage-plan__grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}

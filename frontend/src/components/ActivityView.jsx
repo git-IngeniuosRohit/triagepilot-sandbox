@@ -95,7 +95,10 @@ export default function ActivityView({
                 ) : null}
                 {activeRun ? (
                   <span className="scope-note">
-                    Completed in {formatDuration(activeRun.durationMs)} · {pluralize(activeRun.result.duplicate_candidates.length, 'duplicate')}
+                    Completed in {formatDuration(activeRun.durationMs)} ·{' '}
+                    {activeRun.result?.duplicate_search?.status === 'unavailable'
+                      ? 'duplicate check unavailable'
+                      : pluralize(activeRun.result.duplicate_candidates.length, 'duplicate')}
                   </span>
                 ) : null}
               </div>
@@ -120,17 +123,20 @@ export default function ActivityView({
               ) : null}
             </div>
           ) : (
-            <EmptyState
-              icon="activity"
-              title="No active investigation"
-              description="Dispatch triage from the Agent Workspace. Real request states and completed steps will appear here."
-              action={
-                <button type="button" className="button button--primary button--sm" onClick={() => onNavigate('workspace')}>
+            <div className="activity-request">
+              <ActivityTimeline investigation={investigation} run={activeRun} />
+              <div className="activity-request__footer">
+                <span>No investigation is currently active for this issue.</span>
+                <button
+                  type="button"
+                  className="button button--primary button--sm"
+                  onClick={() => onNavigate('workspace')}
+                >
                   <Icon name="sparkles" size={14} />
                   Open Agent Workspace
                 </button>
-              }
-            />
+              </div>
+            </div>
           )}
         </section>
 

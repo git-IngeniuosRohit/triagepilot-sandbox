@@ -1,5 +1,8 @@
 const LABEL_SEPARATOR = ',';
 
+export const DEFAULT_AGENT_INSTRUCTION =
+  'Investigate this GitHub issue. Summarize the problem, assess its severity and user impact, suggest appropriate labels, check for potential duplicates, and draft a helpful maintainer response. Explain the evidence behind your recommendations.';
+
 export function normalizeLabels(labels) {
   if (!Array.isArray(labels)) {
     return [];
@@ -93,6 +96,13 @@ export function normalizeTriageResponse(data, fallbackIssueNumber) {
     labels,
     labelsText: labels.join(', '),
     reply_draft: responseReplyDraft(response),
+    duplicate_search:
+      response.duplicate_search && typeof response.duplicate_search === 'object'
+        ? response.duplicate_search
+        : null,
+    execution_trace: Array.isArray(response.execution_trace)
+      ? response.execution_trace
+      : [],
   };
 }
 

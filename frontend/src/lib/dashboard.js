@@ -3,6 +3,52 @@ import { failureCategoryLabel } from './providers.js';
 
 export const SEVERITIES = ['critical', 'high', 'medium', 'low'];
 
+export const PLANNED_EXECUTION_STEPS = [
+  {
+    stepNumber: 1,
+    stepId: 'retrieve_issue',
+    title: 'STEP 1 — Retrieve GitHub issue',
+    toolName: 'GitHub REST API',
+    purpose: 'Retrieve the authoritative issue title, body, labels and metadata.',
+  },
+  {
+    stepNumber: 2,
+    stepId: 'retrieve_related_issues',
+    title: 'STEP 2 — Retrieve related issues',
+    toolName: 'GitHub REST API',
+    purpose: 'Collect nearby issues for potential duplicate detection.',
+  },
+  {
+    stepNumber: 3,
+    stepId: 'ai_primary',
+    title: 'STEP 3 — AI investigation',
+    toolName: 'Gemini Interactions API',
+    purpose:
+      'Assess severity, summarize findings, suggest labels, identify potential duplicates and draft a maintainer response.',
+  },
+  {
+    stepNumber: 4,
+    stepId: 'ai_backup',
+    title: 'STEP 4 — Provider recovery if needed',
+    toolName: 'Independent backup Gemini provider',
+    purpose: 'Retry the AI task following a recoverable primary provider failure.',
+  },
+  {
+    stepNumber: 5,
+    stepId: 'validate_result',
+    title: 'STEP 5 — Validate the result',
+    toolName: 'Backend structured-response validation',
+    purpose: 'Ensure the result follows the expected schema and limits.',
+  },
+  {
+    stepNumber: 6,
+    stepId: 'prepare_proposal',
+    title: 'STEP 6 — Prepare the proposal',
+    toolName: 'Proposal builder',
+    purpose: 'Present the result for human review and editing.',
+  },
+];
+
 const SEVERITY_LABELS = new Set([
   'critical',
   'high',
@@ -247,10 +293,69 @@ export function buildActivitySteps(investigation, run) {
   }
 
   if (status === 'completed' && run) {
-    const duplicateCount = Array.isArray(run.result?.duplicate_candidates)
-      ? run.result.duplicate_candidates.length
-      : 0;
     const result = run.result || {};
+    const executionTrace = Array.isArray(result.execution_trace)
+      ? result.execution_trace
+      : [];
+
+    if (executionTrace.length > 0) {
+      const steps = executionTrace.map((event, idx) => ({
+        key: `${event.step_id || 'step'}-${idx}`,
+        stepId: event.step_id || '',
+        toolName: event.tool_name || '',
+        label: event.action || event.step_id || 'Execution step',
+        detail: event.safe_result_summary || '',
+        reason: event.reason || '',
+        state:
+          event.status === 'failed'
+            ? 'error'
+            : event.status === 'partial'
+              ? 'warning'
+              : 'done',
+        at: event.completed_at || event.started_at || null,
+        durationMs:
+          typeof event.duration_ms === 'number' && Number.isFinite(event.duration_ms)
+            ? event.duration_ms
+            : null,
+        errorCategory: event.safe_error_category || null,
+      }));
+
+      if (run.approval?.status === 'applied') {
+        steps.push({
+          key: 'applied',
+          label: 'Applied to GitHub',
+          detail: 'The confirmed labels and reply were written by the backend.',
+          state: 'done',
+          at: run.approval.appliedAt,
+        });
+      } else if (run.approval?.status === 'applying') {
+        steps.push({
+          key: 'applying',
+          label: 'Applying approved changes',
+          detail: 'The confirmed payload is being written to GitHub.',
+          state: 'active',
+          at: null,
+        });
+      } else if (run.approval?.status === 'failed') {
+        steps.push({
+          key: 'approval-failed',
+          label: 'GitHub write failed',
+          detail: run.approval.error || 'GitHub did not accept the change.',
+          state: 'error',
+          at: null,
+        });
+      }
+
+      return steps;
+    }
+
+    const duplicateCount = Array.isArray(result.duplicate_candidates)
+      ? result.duplicate_candidates.length
+      : 0;
+    const duplicateSearch =
+      result.duplicate_search && typeof result.duplicate_search === 'object'
+        ? result.duplicate_search
+        : null;
     const aiSource = result.ai_source;
     const model = typeof result.model === 'string' ? result.model : '';
     const primaryFailure = result.primary_failure;
@@ -313,14 +418,23 @@ export function buildActivitySteps(investigation, run) {
     steps.push({
       key: 'duplicates',
       label:
-        duplicateCount === 0
-          ? 'No duplicate candidates returned'
-          : `${duplicateCount} duplicate candidate${duplicateCount === 1 ? '' : 's'} returned`,
+        duplicateSearch?.status === 'unavailable'
+          ? 'Duplicate search unavailable'
+          : duplicateSearch?.status === 'partial'
+            ? `Duplicate search partial (${duplicateCount} candidate${duplicateCount === 1 ? '' : 's'})`
+            : duplicateCount === 0
+              ? 'No duplicate candidates returned'
+              : `${duplicateCount} duplicate candidate${duplicateCount === 1 ? '' : 's'} returned`,
       detail:
-        duplicateCount === 0
-          ? 'No similar issues were surfaced for review.'
-          : 'Candidates are advisory and are not automatically marked.',
-      state: 'done',
+        duplicateSearch?.status === 'unavailable'
+          ? duplicateSearch.message ||
+            'Duplicate checking could not be completed because GitHub was unavailable.'
+          : duplicateSearch?.status === 'partial'
+            ? duplicateSearch.message || 'Duplicate checking partially completed.'
+            : duplicateCount === 0
+              ? 'No similar issues were surfaced for review.'
+              : 'Candidates are advisory and are not automatically marked.',
+      state: duplicateSearch?.status === 'unavailable' ? 'error' : 'done',
       at: run.completedAt,
     });
 
