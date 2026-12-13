@@ -22,8 +22,9 @@ nearby issue titles, produces a proposal, and waits for an explicit human
 confirmation before adding labels or posting a comment.
 
 **Scope:** this is deliberately a single-user demo. There are no user accounts,
-tenants, roles, database, or background workers. Session run history lives in the
-browser and resets on reload.
+tenants, roles, database, or background workers. Completed run history and
+maintainer reply-tone preferences are persisted in the browser's `localStorage`
+(`triagepilot.v1.*`) and can be cleared anytime from **Run History**.
 
 ---
 
@@ -31,13 +32,22 @@ browser and resets on reload.
 
 | Requirement | How TriagePilot meets it |
 |---|---|
-| 1. Plain-language request starts the agent | The Agent Workspace has a **Task instruction** field. The selected issue remains the target, while the instruction is sent to FastAPI and Gemini. Issue queue selection is unchanged. |
-| 2. Visible plan and progress | The Agent Activity timeline is built only from real request states. It never invents percentages or completed stages. |
-| 3. Two real APIs | Gemini Interactions API performs triage; GitHub REST API reads issues and performs confirmed writes. |
-| 4. Human approval | Labels and reply stay editable. A required checkbox gates the exact payload. The backend rejects missing confirmation, validates the proposal, and blocks exact replay. Duplicate candidates are advisory only and are never auto-closed. |
-| 5. Safe failure | Gemini failures use a clearly labelled deterministic fallback. GitHub errors are returned as errors, including partial-write warnings. Demo/offline data never fabricates a GitHub write. |
+| 1. Plain-language request starts the agent | The Agent Workspace starts with an editable default natural-language instruction for the selected issue (`DEFAULT_AGENT_INSTRUCTION`). The user can modify it freely while the selected issue remains the authoritative target. |
+| 2. Visible plan and step-by-step progress | Before dispatch, a 6-step execution plan shows each planned step, tool, and purpose as `Planned` (never completed). After completion, `Agent Activity` renders the backend's actual `execution_trace` with UTC timestamps, measured durations (`duration_ms`), tool names, reasons, and honest outcomes. |
+| 3. Two real APIs | GitHub REST API reads issues, nearby candidate issues/excerpts, comments, and repo labels, and performs confirmed writes; Gemini Interactions API (`gemini-3.8-flash`) produces structured triage. |
+| 4. Human approval | Labels and reply stay editable. A required checkbox gates the exact payload. The backend rejects missing confirmation (`confirmed: true`), validates limits, and blocks exact replay. Duplicate candidates are advisory only and never auto-closed. |
+| 5. Safe failure | Primary Gemini failures trigger at most one backup Gemini call on an independent project, then fall back to a clearly labelled deterministic rule-based triage. Failed GitHub duplicate searches explicitly report `unavailable` rather than claiming zero matches. |
 | 6. Finished result | Successful writes return real labels, a comment URL, and a visible approval receipt. |
-| 7. README | This document covers the target user, task, AI usage, security configuration, and the timing measurements that still need to be taken. |
+| 7. README | Documents target user, task, 6-step workflow, APIs, primary/backup + fallback, execution trace, human approval, setup, `ALLOWED_ISSUE_NUMBERS` demo protection, timing placeholders, and test-issue evaluation placeholders. |
+
+### Six-step investigation workflow
+
+1. **STEP 1 — Retrieve GitHub issue** (`GitHub REST API`): Retrieve the authoritative issue title, body, labels, comments, and metadata.
+2. **STEP 2 — Retrieve related issues** (`GitHub REST API`): Collect nearby issues and bounded description excerpts for potential duplicate detection, returning explicit `completed` / `partial` / `unavailable` status.
+3. **STEP 3 — AI investigation** (`Gemini Interactions API`): Assess severity, summarize findings, suggest labels, identify potential duplicates, and draft a maintainer response.
+4. **STEP 4 — Provider recovery if needed** (`Independent backup Gemini provider`): Retry the AI task once following a recoverable primary provider failure (recorded in `execution_trace` only if actually invoked).
+5. **STEP 5 — Validate the result** (`Backend structured-response validation`): Ensure the result matches `TRIAGE_SCHEMA` and approval limits, filter already-applied labels, and drop self-referential duplicates.
+6. **STEP 6 — Prepare the proposal** (`Proposal builder`): Present the editable result and verification notes for human review before any GitHub write.
 
 ---
 
@@ -95,6 +105,19 @@ Do not publish a speed-up percentage until those three measurements exist.
 | `#5` | _TBD_ | _TBD (from UI)_ | _TBD_ | _TBD_ |
 | `#6` | _TBD_ | _TBD (from UI)_ | _TBD_ | _TBD_ |
 | **Median** | _TBD_ | _TBD_ | _TBD_ | — |
+
+### Multi-issue evaluation template (5–10 test issues — measurements pending)
+
+> **Evaluation placeholder:** No accuracy percentage or aggregate score is claimed until these 5–10 test runs are completed and verified by a human reviewer.
+
+| Issue # | Expected Severity | Agent Severity | Duplicate Status (`completed`/`unavailable`) | Net-New Labels Accurate? | Reply Quality Notes |
+|---|---|---|---|---|---|
+| `#1` | _TBD_ | _TBD_ | _TBD_ | _TBD_ | _TBD_ |
+| `#2` | _TBD_ | _TBD_ | _TBD_ | _TBD_ | _TBD_ |
+| `#3` | _TBD_ | _TBD_ | _TBD_ | _TBD_ | _TBD_ |
+| `#4` | _TBD_ | _TBD_ | _TBD_ | _TBD_ | _TBD_ |
+| `#5` | _TBD_ | _TBD_ | _TBD_ | _TBD_ | _TBD_ |
+| `#6` | _TBD_ | _TBD_ | _TBD_ | _TBD_ | _TBD_ |
 
 ---
 
@@ -231,9 +254,9 @@ npm run build
 | `GEMINI_BACKUP_MODEL` | Optional | Backup Gemini model. Defaults to the primary model when unset. |
 | `GEMINI_TIMEOUT_SECONDS` | Optional | Gemini request timeout in seconds (5–180, default `60`). |
 | `APP_ENV` | Recommended | Set to `production` for deployment. Disables `/docs`, `/redoc`, and `/openapi.json`. |
-| `ALLOWED_HOSTS` | Deployment | Comma-separated hostnames, no scheme or port. Defaults keep `localhost`, `127.0.0.1`, and the test host working. |
-| `ALLOWED_ORIGINS` | Deployment | Comma-separated exact origins, e.g. `https://triagepilot.example.com`. Wildcards are ignored. Same-origin requests are accepted automatically. |
-| `ALLOWED_ISSUE_NUMBERS` | Strongly recommended | Comma-separated issue numbers/ranges for the sandbox, e.g. `2,3,10-12`. When set, other issues are blocked for reads, triage, and approval. |
+| `ALLOWED_HOSTS` | Deployment | Comma-separated hostnames, no scheme or port. Defaults keep `localhost`, `127.0.0.1`, and the test host working; `RENDER_EXTERNAL_HOSTNAME` is also automatically accepted when set on Render. |
+| `ALLOWED_ORIGINS` | Deployment | Comma-separated exact origins, e.g. `https://triagepilot-sandbox.vercel.app`. Wildcards are ignored. Same-origin requests are accepted automatically. |
+| `ALLOWED_ISSUE_NUMBERS` | **Required for public demo** | Comma-separated issue numbers/ranges for the sandbox, e.g. `1,2,3`. Enforced server-side on listing, triage, and approval so unrelated repository issues cannot be modified. |
 | `RATE_LIMIT_TRIAGE_PER_MINUTE` | Optional | Per-client triage limit. Default `20`. |
 | `RATE_LIMIT_APPROVE_PER_MINUTE` | Optional | Per-client approval limit. Default `6`. |
 | `MAX_REQUEST_BYTES` | Optional | Request body cap. Default `65536`; allowed range `4096`–`1048576`. |
@@ -306,12 +329,30 @@ positive integer. The selected GitHub issue is always the target.
   ],
   "reply_draft": "Draft response text...",
   "fallback_used": false,
-  "issue_number": 3
+  "issue_number": 3,
+  "duplicate_search": {
+    "status": "completed",
+    "message": "Checked 2 nearby issue(s) from GitHub.",
+    "candidates_checked": 2
+  },
+  "execution_trace": [
+    {
+      "step_id": "retrieve_issue",
+      "tool_name": "GitHub REST API",
+      "action": "Retrieve GitHub issue #3",
+      "reason": "Retrieve the authoritative issue title, body, labels, and metadata.",
+      "status": "completed",
+      "started_at": "2026-12-13T14:00:00+00:00",
+      "completed_at": "2026-12-13T14:00:00.210000+00:00",
+      "duration_ms": 210,
+      "safe_result_summary": "Retrieved issue #3 (1 existing label(s)).",
+      "safe_error_category": null
+    }
+  ]
 }
 ```
 
-When the fallback is used, `fallback_used` is `true` and `fallback_reason` is one
-of `gemini_unavailable`, `gemini_not_configured`, or `forced_for_testing`.
+When the fallback is used, `fallback_used` is `true` and `fallback_reason` reflects the actual cause (`gemini_unavailable`, `gemini_quota_exhausted`, `gemini_not_configured`, `gemini_all_providers_failed`, or `forced_for_testing`). When GitHub cannot list nearby issues, `duplicate_search.status` is `unavailable` with `"Duplicate checking could not be completed because GitHub was unavailable."` so a failed search is never misreported as zero matches.
 
 ### Approval request
 
