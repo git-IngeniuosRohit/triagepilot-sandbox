@@ -359,12 +359,54 @@ class GeminiAllProvidersFailed(GeminiError):
         backup_failure: str,
         primary_detail: Optional[str] = None,
         backup_detail: Optional[str] = None,
+        provider_events: Optional[list[dict[str, Any]]] = None,
     ) -> None:
         super().__init__(message)
         self.primary_failure = primary_failure
         self.backup_failure = backup_failure
         self.primary_detail = primary_detail
         self.backup_detail = backup_detail
+        self.provider_events = list(provider_events or [])
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _trace_event(
+    *,
+    step_id: str,
+    tool_name: str,
+    action: str,
+    reason: str,
+    status: str,
+    started_at: str,
+    completed_at: str,
+    duration_ms: float,
+    safe_result_summary: str,
+    safe_error_category: Optional[str] = None,
+) -> dict[str, Any]:
+    return {
+        "step_id": step_id,
+        "tool_name": tool_name,
+        "action": action,
+        "reason": reason,
+        "status": status,
+        "started_at": started_at,
+        "completed_at": completed_at,
+        "duration_ms": max(0, int(round(duration_ms))),
+        "safe_result_summary": safe_result_summary,
+        "safe_error_category": safe_error_category,
+    }
+
+
+async def _timed_async(coro):
+    started_at = _utc_now_iso()
+    t0 = time.perf_counter()
+    value = await coro
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    completed_at = _utc_now_iso()
+    return value, started_at, completed_at, elapsed_ms
 
 
 DEFAULT_GEMINI_MODEL = "gemini-3.8-flash"
@@ -840,8 +882,9 @@ async def _fetch_github_issue(
 
 async def _fetch_recent_issues(
     repo: str, headers: dict[str, str], exclude_number: Optional[int] = None
-) -> tuple[list[dict[str, Any]], bool]:
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     url = f"https://api.github.com/repos/{repo}/issues"
+    unavailable_msg = "Duplicate checking could not be completed because GitHub was unavailable."
     try:
         async with httpx.AsyncClient(timeout=10.0) as client:
             resp = await client.get(
@@ -850,20 +893,78 @@ async def _fetch_recent_issues(
                 params={"state": "all", "per_page": 20},
             )
         if resp.status_code >= 400:
-            return [], False
+            return [], {
+                "status": "unavailable",
+                "message": unavailable_msg,
+                "candidates_checked": 0,
+                "error_category": f"github_http_{resp.status_code}",
+            }
         items = resp.json()
         if not isinstance(items, list):
-            return [], False
-        return (
-            [
-                {"number": item["number"], "title": item["title"]}
-                for item in items
-                if "pull_request" not in item and item["number"] != exclude_number
-            ],
-            True,
-        )
-    except (httpx.HTTPError, KeyError, TypeError, ValueError):
-        return [], False
+            return [], {
+                "status": "unavailable",
+                "message": unavailable_msg,
+                "candidates_checked": 0,
+                "error_category": "github_invalid_response",
+            }
+        candidates: list[dict[str, Any]] = []
+        malformed_count = 0
+        for item in items:
+            if not isinstance(item, dict):
+                malformed_count += 1
+                continue
+            if "pull_request" in item:
+                continue
+            number = item.get("number")
+            title = item.get("title")
+            if isinstance(number, bool) or not isinstance(number, int) or not isinstance(title, str):
+                malformed_count += 1
+                continue
+            if number == exclude_number:
+                continue
+            raw_body = item.get("body")
+            excerpt = (
+                " ".join(raw_body.split())[:180]
+                if isinstance(raw_body, str) and raw_body.strip()
+                else ""
+            )
+            candidates.append(
+                {
+                    "number": number,
+                    "title": title,
+                    "excerpt": excerpt,
+                }
+            )
+        if malformed_count > 0 and candidates:
+            return candidates, {
+                "status": "partial",
+                "message": (
+                    f"Duplicate checking partially completed ({len(candidates)} candidate(s) loaded; "
+                    f"{malformed_count} record(s) could not be parsed)."
+                ),
+                "candidates_checked": len(candidates),
+                "error_category": "github_partial_response",
+            }
+        if malformed_count > 0 and not candidates:
+            return [], {
+                "status": "unavailable",
+                "message": unavailable_msg,
+                "candidates_checked": 0,
+                "error_category": "github_invalid_response",
+            }
+        return candidates, {
+            "status": "completed",
+            "message": f"Checked {len(candidates)} nearby issue(s) from GitHub.",
+            "candidates_checked": len(candidates),
+            "error_category": None,
+        }
+    except (httpx.HTTPError, TypeError, ValueError):
+        return [], {
+            "status": "unavailable",
+            "message": unavailable_msg,
+            "candidates_checked": 0,
+            "error_category": "github_unavailable",
+        }
 
 
 async def _fetch_repo_labels(
@@ -1396,7 +1497,9 @@ def _call_gemini(
     # Build prompt with recent issues context. The authoritative schema is sent
     # through the SDK's response_format below, so it is not duplicated here.
     candidates_text = "\n".join(
-        f"- #{item['number']}: {item['title']}" for item in recent_issues[:15]
+        f"- #{item['number']}: {item['title']}"
+        + (f" — {item['excerpt']}" if item.get("excerpt") else "")
+        for item in recent_issues[:15]
     )
     comments_text = "\n".join(
         f"- @{item['user']}: {item['body']}" for item in (comments or [])[:10]
@@ -1582,8 +1685,11 @@ def _call_gemini_with_failover(
 
     primary_error: Optional[GeminiError] = None
     primary_category = ""
+    provider_events: list[dict[str, Any]] = []
 
     if primary.configured:
+        p_started = _utc_now_iso()
+        p_t0 = time.perf_counter()
         try:
             kwargs: dict[str, Any] = {"model": primary.model}
             if comments is not None:
@@ -1599,10 +1705,29 @@ def _call_gemini_with_failover(
                 **kwargs,
             )
         except GeminiError as exc:
+            p_elapsed = (time.perf_counter() - p_t0) * 1000.0
+            p_completed = _utc_now_iso()
             primary_error = exc
             primary_category = _provider_failure_category(exc)
             _provider_health.record_failure(
                 primary.slot, primary_category, primary.model
+            )
+            provider_events.append(
+                _trace_event(
+                    step_id="ai_primary",
+                    tool_name="Gemini Interactions API",
+                    action="Run AI investigation on primary Gemini provider",
+                    reason=(
+                        "Assess severity, summarize findings, suggest labels, identify "
+                        "potential duplicates, and draft a maintainer response."
+                    ),
+                    status="failed",
+                    started_at=p_started,
+                    completed_at=p_completed,
+                    duration_ms=p_elapsed,
+                    safe_result_summary=f"Primary Gemini failed ({primary_category}).",
+                    safe_error_category=primary_category,
+                )
             )
             logger.warning(
                 "Primary Gemini failed (%s); attempting backup: %s",
@@ -1610,19 +1735,57 @@ def _call_gemini_with_failover(
                 _provider_failure_detail(exc),
             )
         else:
+            p_elapsed = (time.perf_counter() - p_t0) * 1000.0
+            p_completed = _utc_now_iso()
             _provider_health.record_success(primary.slot, primary.model)
+            provider_events.append(
+                _trace_event(
+                    step_id="ai_primary",
+                    tool_name="Gemini Interactions API",
+                    action="Run AI investigation on primary Gemini provider",
+                    reason=(
+                        "Assess severity, summarize findings, suggest labels, identify "
+                        "potential duplicates, and draft a maintainer response."
+                    ),
+                    status="completed",
+                    started_at=p_started,
+                    completed_at=p_completed,
+                    duration_ms=p_elapsed,
+                    safe_result_summary=(
+                        f"Primary Gemini ({primary.model}) returned structured triage."
+                    ),
+                )
+            )
             return {
                 **result,
                 **_gemini_result_metadata(slot="primary", model=primary.model),
+                "_provider_events": provider_events,
             }
     else:
         primary_category = "not_configured"
+        now_ts = _utc_now_iso()
+        provider_events.append(
+            _trace_event(
+                step_id="ai_primary",
+                tool_name="Gemini Interactions API",
+                action="Check primary Gemini provider availability",
+                reason="Run primary AI triage investigation.",
+                status="failed",
+                started_at=now_ts,
+                completed_at=now_ts,
+                duration_ms=0.0,
+                safe_result_summary="Primary Gemini is not configured (GEMINI_API_KEY missing).",
+                safe_error_category="not_configured",
+            )
+        )
         logger.warning(
             "Primary Gemini is not configured (GEMINI_API_KEY missing); "
             "attempting backup only"
         )
 
     if backup.configured and not backup.duplicate_of_primary:
+        b_started = _utc_now_iso()
+        b_t0 = time.perf_counter()
         try:
             kwargs = {"model": backup.model}
             if comments is not None:
@@ -1638,9 +1801,25 @@ def _call_gemini_with_failover(
                 **kwargs,
             )
         except GeminiError as exc:
+            b_elapsed = (time.perf_counter() - b_t0) * 1000.0
+            b_completed = _utc_now_iso()
             backup_category = _provider_failure_category(exc)
             _provider_health.record_failure(
                 backup.slot, backup_category, backup.model
+            )
+            provider_events.append(
+                _trace_event(
+                    step_id="ai_backup",
+                    tool_name="Independent Backup Gemini Provider",
+                    action="Retry AI investigation on backup Gemini provider",
+                    reason="Recover from recoverable primary Gemini failure.",
+                    status="failed",
+                    started_at=b_started,
+                    completed_at=b_completed,
+                    duration_ms=b_elapsed,
+                    safe_result_summary=f"Backup Gemini failed ({backup_category}).",
+                    safe_error_category=backup_category,
+                )
             )
             logger.warning(
                 "Backup Gemini failed (%s): %s",
@@ -1655,9 +1834,27 @@ def _call_gemini_with_failover(
                     _provider_failure_detail(primary_error) if primary_error else None
                 ),
                 backup_detail=_provider_failure_detail(exc),
+                provider_events=provider_events,
             ) from exc
         else:
+            b_elapsed = (time.perf_counter() - b_t0) * 1000.0
+            b_completed = _utc_now_iso()
             _provider_health.record_success(backup.slot, backup.model)
+            provider_events.append(
+                _trace_event(
+                    step_id="ai_backup",
+                    tool_name="Independent Backup Gemini Provider",
+                    action="Retry AI investigation on backup Gemini provider",
+                    reason="Recover from recoverable primary Gemini failure.",
+                    status="completed",
+                    started_at=b_started,
+                    completed_at=b_completed,
+                    duration_ms=b_elapsed,
+                    safe_result_summary=(
+                        f"Backup Gemini ({backup.model}) returned structured triage."
+                    ),
+                )
+            )
             logger.warning(
                 "Primary Gemini failed (%s); backup Gemini project succeeded",
                 primary_category,
@@ -1676,6 +1873,7 @@ def _call_gemini_with_failover(
                         ),
                     },
                 ),
+                "_provider_events": provider_events,
             }
 
     backup_reason = (
@@ -1690,6 +1888,7 @@ def _call_gemini_with_failover(
         primary_detail=(
             _provider_failure_detail(primary_error) if primary_error else None
         ),
+        provider_events=provider_events,
     )
 
 
@@ -1886,16 +2085,25 @@ async def triage_issue(
     body = payload.body or ""
     instruction = (payload.instruction or "").strip()
     recent_issues: list[dict[str, Any]] = []
+    duplicate_search: dict[str, Any] = {
+        "status": "unavailable",
+        "message": "Duplicate checking could not be completed because GitHub was unavailable.",
+        "candidates_checked": 0,
+        "error_category": "github_not_configured",
+    }
     existing_issue_labels: list[str] = []
     repo_labels: list[str] = []
     repo_labels_fetched = False
     issue_comments: list[dict[str, str]] = []
     tool_trace: list[dict[str, str]] = []
+    execution_trace: list[dict[str, Any]] = []
 
     if payload.issue_number is not None:
         _ensure_issue_allowed(payload.issue_number)
         headers, repo = _get_headers(require_token=True)
-        issue = await _fetch_github_issue(repo, headers, payload.issue_number)
+        issue, issue_start, issue_end, issue_ms = await _timed_async(
+            _fetch_github_issue(repo, headers, payload.issue_number)
+        )
         title = issue.get("title") or title
         body = issue.get("body") or ""
         existing_issue_labels = [
@@ -1903,6 +2111,22 @@ async def triage_issue(
             for lbl in issue.get("labels", [])
             if isinstance(lbl, dict) and isinstance(lbl.get("name"), str) and lbl["name"].strip()
         ]
+        execution_trace.append(
+            _trace_event(
+                step_id="retrieve_issue",
+                tool_name="GitHub REST API",
+                action=f"Retrieve GitHub issue #{payload.issue_number}",
+                reason="Retrieve the authoritative issue title, body, labels, and metadata.",
+                status="completed",
+                started_at=issue_start,
+                completed_at=issue_end,
+                duration_ms=issue_ms,
+                safe_result_summary=(
+                    f"Retrieved issue #{payload.issue_number} "
+                    f"({len(existing_issue_labels)} existing label(s))."
+                ),
+            )
+        )
         tool_trace.append(
             {
                 "tool": "github.get_issue",
@@ -1915,25 +2139,38 @@ async def triage_issue(
             }
         )
         (
-            (recent_issues, recent_issues_ok),
+            ((recent_issues, duplicate_search), rel_start, rel_end, rel_ms),
             (repo_labels, repo_labels_fetched),
             (issue_comments, comments_fetched),
         ) = await asyncio.gather(
-            _fetch_recent_issues(repo, headers, exclude_number=payload.issue_number),
+            _timed_async(
+                _fetch_recent_issues(repo, headers, exclude_number=payload.issue_number)
+            ),
             _fetch_repo_labels(repo, headers),
             _fetch_issue_comments(repo, headers, payload.issue_number),
+        )
+        dup_status = duplicate_search["status"]
+        execution_trace.append(
+            _trace_event(
+                step_id="retrieve_related_issues",
+                tool_name="GitHub REST API",
+                action="Retrieve related issues for duplicate search",
+                reason="Collect nearby issues for potential duplicate detection.",
+                status="completed" if dup_status == "completed" else ("partial" if dup_status == "partial" else "failed"),
+                started_at=rel_start,
+                completed_at=rel_end,
+                duration_ms=rel_ms,
+                safe_result_summary=duplicate_search["message"],
+                safe_error_category=duplicate_search.get("error_category"),
+            )
         )
         tool_trace.extend(
             [
                 {
                     "tool": "github.list_recent_issues",
                     "purpose": "Fetch nearby repository issues for duplicate detection",
-                    "status": "ok" if recent_issues_ok else "degraded",
-                    "detail": (
-                        f"Loaded {len(recent_issues)} nearby issue(s)."
-                        if recent_issues_ok
-                        else "Nearby issues unavailable; continued without duplicate context."
-                    ),
+                    "status": "ok" if dup_status == "completed" else "degraded",
+                    "detail": duplicate_search["message"],
                 },
                 {
                     "tool": "github.list_repo_labels",
@@ -1959,10 +2196,26 @@ async def triage_issue(
         )
     elif os.getenv("GITHUB_REPO", "").strip():
         headers, repo = _get_headers(require_token=False)
-        (recent_issues, recent_issues_ok), (repo_labels, repo_labels_fetched) = (
-            await asyncio.gather(
-                _fetch_recent_issues(repo, headers),
-                _fetch_repo_labels(repo, headers),
+        (
+            ((recent_issues, duplicate_search), rel_start, rel_end, rel_ms),
+            (repo_labels, repo_labels_fetched),
+        ) = await asyncio.gather(
+            _timed_async(_fetch_recent_issues(repo, headers)),
+            _fetch_repo_labels(repo, headers),
+        )
+        dup_status = duplicate_search["status"]
+        execution_trace.append(
+            _trace_event(
+                step_id="retrieve_related_issues",
+                tool_name="GitHub REST API",
+                action="Retrieve related issues for duplicate search",
+                reason="Collect nearby issues for potential duplicate detection.",
+                status="completed" if dup_status == "completed" else ("partial" if dup_status == "partial" else "failed"),
+                started_at=rel_start,
+                completed_at=rel_end,
+                duration_ms=rel_ms,
+                safe_result_summary=duplicate_search["message"],
+                safe_error_category=duplicate_search.get("error_category"),
             )
         )
         tool_trace.extend(
@@ -1970,12 +2223,8 @@ async def triage_issue(
                 {
                     "tool": "github.list_recent_issues",
                     "purpose": "Fetch nearby repository issues for duplicate detection",
-                    "status": "ok" if recent_issues_ok else "degraded",
-                    "detail": (
-                        f"Loaded {len(recent_issues)} nearby issue(s)."
-                        if recent_issues_ok
-                        else "Nearby issues unavailable; continued without duplicate context."
-                    ),
+                    "status": "ok" if dup_status == "completed" else "degraded",
+                    "detail": duplicate_search["message"],
                 },
                 {
                     "tool": "github.list_repo_labels",
@@ -1990,7 +2239,15 @@ async def triage_issue(
             ]
         )
 
+    clean_duplicate_search = {
+        "status": duplicate_search["status"],
+        "message": duplicate_search["message"],
+        "candidates_checked": duplicate_search["candidates_checked"],
+    }
+
     def _finalize_triage(raw_result: dict[str, Any]) -> dict[str, Any]:
+        val_started = _utc_now_iso()
+        val_t0 = time.perf_counter()
         checked = _self_check_triage_result(
             raw_result,
             issue_number=payload.issue_number,
@@ -1998,6 +2255,27 @@ async def triage_issue(
             repo_labels=repo_labels,
             repo_labels_fetched=repo_labels_fetched,
         )
+        if clean_duplicate_search["status"] == "unavailable":
+            checked["duplicate_candidates"] = []
+        val_elapsed = (time.perf_counter() - val_t0) * 1000.0
+        val_completed = _utc_now_iso()
+
+        execution_trace.append(
+            _trace_event(
+                step_id="validate_result",
+                tool_name="Backend Structured-Response Validation",
+                action="Validate structured schema, limits, and self-check rules",
+                reason="Ensure the result follows the expected schema and limits.",
+                status="completed",
+                started_at=val_started,
+                completed_at=val_completed,
+                duration_ms=val_elapsed,
+                safe_result_summary=" ".join(checked["self_check"]["notes"]),
+            )
+        )
+
+        prop_started = _utc_now_iso()
+        prop_t0 = time.perf_counter()
         trace = [
             *tool_trace,
             {
@@ -2007,10 +2285,57 @@ async def triage_issue(
                 "detail": " ".join(checked["self_check"]["notes"]),
             },
         ]
-        return _with_issue_number({**checked, "tool_trace": trace}, payload.issue_number)
+        proposal = _with_issue_number(
+            {
+                **checked,
+                "duplicate_search": clean_duplicate_search,
+                "tool_trace": trace,
+            },
+            payload.issue_number,
+        )
+        prop_elapsed = (time.perf_counter() - prop_t0) * 1000.0
+        prop_completed = _utc_now_iso()
+        execution_trace.append(
+            _trace_event(
+                step_id="prepare_proposal",
+                tool_name="Proposal Builder",
+                action="Prepare editable triage proposal",
+                reason="Present the result for human review and editing.",
+                status="completed",
+                started_at=prop_started,
+                completed_at=prop_completed,
+                duration_ms=prop_elapsed,
+                safe_result_summary=(
+                    f"Prepared proposal with {len(proposal.get('labels', []))} label(s) "
+                    "for human confirmation."
+                ),
+            )
+        )
+        proposal["execution_trace"] = list(execution_trace)
+        return proposal
 
     # This header is a local debugging aid only; deployment must opt in.
     if x_force_fallback == "1" and _env_bool("ALLOW_FORCE_FALLBACK", False):
+        fb_started = _utc_now_iso()
+        fb_t0 = time.perf_counter()
+        fallback_result = _rule_based_triage(
+            title, body, recent_issues, reason="forced_for_testing"
+        )
+        fb_elapsed = (time.perf_counter() - fb_t0) * 1000.0
+        fb_completed = _utc_now_iso()
+        execution_trace.append(
+            _trace_event(
+                step_id="deterministic_fallback",
+                tool_name="Deterministic Rule Fallback",
+                action="Generate deterministic fallback triage (forced)",
+                reason="X-Force-Fallback local debug flag enabled.",
+                status="completed",
+                started_at=fb_started,
+                completed_at=fb_completed,
+                duration_ms=fb_elapsed,
+                safe_result_summary="Returned deterministic rule-based triage (forced_for_testing).",
+            )
+        )
         tool_trace.append(
             {
                 "tool": "triage.rule_fallback",
@@ -2019,11 +2344,7 @@ async def triage_issue(
                 "detail": "Returned rule-based triage.",
             }
         )
-        return _finalize_triage(
-            _rule_based_triage(
-                title, body, recent_issues, reason="forced_for_testing"
-            )
-        )
+        return _finalize_triage(fallback_result)
 
     # Call Gemini with provider failover: primary first, then backup once.
     try:
@@ -2040,6 +2361,8 @@ async def triage_issue(
             instruction,
             **failover_kwargs,
         )
+        provider_events = result.pop("_provider_events", [])
+        execution_trace.extend(provider_events)
         if result.get("ai_source") == "backup":
             primary_cat = (result.get("primary_failure") or {}).get(
                 "category", "unavailable"
@@ -2077,6 +2400,7 @@ async def triage_issue(
         return _finalize_triage(result)
     except GeminiAllProvidersFailed as exc:
         _provider_health.set_fallback_active()
+        execution_trace.extend(getattr(exc, "provider_events", []))
         backup_config = _gemini_provider_configs()[1]
         backup_usable = bool(
             backup_config.configured and not backup_config.duplicate_of_primary
@@ -2113,8 +2437,27 @@ async def triage_issue(
                 "detail": "Returned rule-based triage (no AI content).",
             }
         )
+        fb_started = _utc_now_iso()
+        fb_t0 = time.perf_counter()
         result = _rule_based_triage(
             title, body, recent_issues, reason=fallback_reason
+        )
+        fb_elapsed = (time.perf_counter() - fb_t0) * 1000.0
+        fb_completed = _utc_now_iso()
+        execution_trace.append(
+            _trace_event(
+                step_id="deterministic_fallback",
+                tool_name="Deterministic Rule Fallback",
+                action="Generate deterministic fallback triage",
+                reason="Provide safe non-AI triage after Gemini providers failed.",
+                status="completed",
+                started_at=fb_started,
+                completed_at=fb_completed,
+                duration_ms=fb_elapsed,
+                safe_result_summary=(
+                    f"Deterministic fallback generated ({fallback_reason}); no AI content returned."
+                ),
+            )
         )
         result.update(
             {
@@ -2167,6 +2510,21 @@ async def triage_issue(
             err_msg,
         )
 
+    now_ts = _utc_now_iso()
+    execution_trace.append(
+        _trace_event(
+            step_id="ai_primary",
+            tool_name="Gemini Interactions API",
+            action="Run AI investigation on primary Gemini provider",
+            reason="Assess severity, summarize findings, suggest labels, and draft reply.",
+            status="failed",
+            started_at=now_ts,
+            completed_at=now_ts,
+            duration_ms=0.0,
+            safe_result_summary=f"Gemini failed ({fallback_reason}).",
+            safe_error_category=fallback_reason,
+        )
+    )
     tool_trace.append(
         {
             "tool": "gemini.interactions.create",
@@ -2183,7 +2541,26 @@ async def triage_issue(
             "detail": "Returned rule-based triage (no AI content).",
         }
     )
+    fb_started = _utc_now_iso()
+    fb_t0 = time.perf_counter()
     result = _rule_based_triage(title, body, recent_issues, reason=fallback_reason)
+    fb_elapsed = (time.perf_counter() - fb_t0) * 1000.0
+    fb_completed = _utc_now_iso()
+    execution_trace.append(
+        _trace_event(
+            step_id="deterministic_fallback",
+            tool_name="Deterministic Rule Fallback",
+            action="Generate deterministic fallback triage",
+            reason="Provide safe non-AI triage after Gemini fallback triggered.",
+            status="completed",
+            started_at=fb_started,
+            completed_at=fb_completed,
+            duration_ms=fb_elapsed,
+            safe_result_summary=(
+                f"Deterministic fallback generated ({fallback_reason}); no AI content returned."
+            ),
+        )
+    )
     result.update(
         {
             "ai_source": "fallback",

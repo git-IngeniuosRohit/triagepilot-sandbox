@@ -1501,3 +1501,198 @@ def test_triage_degrades_gracefully_when_labels_and_comments_fail(monkeypatch):
     assert by_tool["github.list_repo_labels"]["status"] == "degraded"
     assert by_tool["github.list_issue_comments"]["status"] == "degraded"
     assert by_tool["triage.self_check"]["status"] == "ok"
+
+
+def _assert_valid_trace_events(events):
+    required = {
+        "step_id",
+        "tool_name",
+        "action",
+        "reason",
+        "status",
+        "started_at",
+        "completed_at",
+        "duration_ms",
+        "safe_result_summary",
+        "safe_error_category",
+    }
+    assert events
+    for event in events:
+        assert required.issubset(event.keys())
+        assert isinstance(event["duration_ms"], int) and event["duration_ms"] >= 0
+        assert event["started_at"].endswith("+00:00")
+        assert event["completed_at"].endswith("+00:00")
+
+
+def test_execution_trace_primary_success_has_ordered_events_and_candidate_excerpts(
+    monkeypatch,
+):
+    class CandidateContextClient(RecordingAsyncClient):
+        async def get(self, url, headers=None, params=None):
+            self.get_calls.append({"url": url, "headers": headers, "params": params})
+            if url.endswith("/issues/1"):
+                return FakeResponse(
+                    {"title": "PDF crash", "body": "Crashes on large upload.", "labels": []}
+                )
+            if url.endswith("/issues"):
+                return FakeResponse(
+                    [
+                        {
+                            "number": 2,
+                            "title": "Renderer exits on huge PDF",
+                            "body": "Occurs whenever file size exceeds 40 MB.",
+                        }
+                    ]
+                )
+            return FakeResponse([])
+
+    RecordingAsyncClient.instances.clear()
+    monkeypatch.setattr(main.httpx, "AsyncClient", CandidateContextClient)
+    monkeypatch.setenv("GITHUB_REPO", "test-owner/test-repo")
+    _, interactions = install_fake_genai(monkeypatch, [fake_interaction()])
+
+    response = api_client.post("/api/triage", json={"issue_number": 1})
+
+    assert response.status_code == 200
+    data = response.json()
+    assert data["duplicate_search"]["status"] == "completed"
+    assert data["duplicate_search"]["candidates_checked"] == 1
+    assert "Occurs whenever file size exceeds 40 MB." in interactions.calls[0]["input"]
+    trace = data["execution_trace"]
+    _assert_valid_trace_events(trace)
+    assert [e["step_id"] for e in trace] == [
+        "retrieve_issue",
+        "retrieve_related_issues",
+        "ai_primary",
+        "validate_result",
+        "prepare_proposal",
+    ]
+    assert all(e["status"] == "completed" for e in trace)
+
+
+def test_execution_trace_primary_failure_then_backup_success(monkeypatch):
+    RecordingAsyncClient.instances.clear()
+    monkeypatch.setattr(main.httpx, "AsyncClient", RecordingAsyncClient)
+    monkeypatch.setenv("GITHUB_REPO", "test-owner/test-repo")
+    enable_backup(monkeypatch)
+    install_fake_genai(monkeypatch, [quota_error(), fake_interaction()])
+
+    response = api_client.post("/api/triage", json={"issue_number": 1})
+
+    assert response.status_code == 200
+    data = response.json()
+    assert data["ai_source"] == "backup"
+    assert data["fallback_used"] is False
+    trace = data["execution_trace"]
+    _assert_valid_trace_events(trace)
+    assert [e["step_id"] for e in trace] == [
+        "retrieve_issue",
+        "retrieve_related_issues",
+        "ai_primary",
+        "ai_backup",
+        "validate_result",
+        "prepare_proposal",
+    ]
+    by_id = {e["step_id"]: e for e in trace}
+    assert by_id["ai_primary"]["status"] == "failed"
+    assert by_id["ai_primary"]["safe_error_category"] == "quota_exhausted"
+    assert by_id["ai_backup"]["status"] == "completed"
+    assert os.environ["GEMINI_API_KEY"] not in json.dumps(trace)
+    assert os.environ["GEMINI_BACKUP_API_KEY"] not in json.dumps(trace)
+
+
+def test_execution_trace_both_providers_fail_records_deterministic_fallback(monkeypatch):
+    RecordingAsyncClient.instances.clear()
+    monkeypatch.setattr(main.httpx, "AsyncClient", RecordingAsyncClient)
+    monkeypatch.setenv("GITHUB_REPO", "test-owner/test-repo")
+    enable_backup(monkeypatch)
+    install_fake_genai(monkeypatch, [quota_error(), quota_error()])
+
+    response = api_client.post("/api/triage", json={"issue_number": 1})
+
+    assert response.status_code == 200
+    data = response.json()
+    assert data["fallback_used"] is True
+    assert data["ai_source"] == "fallback"
+    trace = data["execution_trace"]
+    _assert_valid_trace_events(trace)
+    assert [e["step_id"] for e in trace] == [
+        "retrieve_issue",
+        "retrieve_related_issues",
+        "ai_primary",
+        "ai_backup",
+        "deterministic_fallback",
+        "validate_result",
+        "prepare_proposal",
+    ]
+    by_id = {e["step_id"]: e for e in trace}
+    assert by_id["ai_primary"]["status"] == "failed"
+    assert by_id["ai_backup"]["status"] == "failed"
+    assert by_id["deterministic_fallback"]["status"] == "completed"
+
+
+def test_related_issue_search_failure_distinct_from_zero_matches(monkeypatch):
+    class DuplicateSearchFailClient(RecordingAsyncClient):
+        async def get(self, url, headers=None, params=None):
+            self.get_calls.append({"url": url, "headers": headers, "params": params})
+            if url.endswith("/issues/1"):
+                return FakeResponse({"title": "Crash", "body": "Body", "labels": []})
+            if url.endswith("/issues"):
+                return FakeResponse(status_code=503, text="GitHub unavailable")
+            return FakeResponse([])
+
+    RecordingAsyncClient.instances.clear()
+    monkeypatch.setattr(main.httpx, "AsyncClient", DuplicateSearchFailClient)
+    monkeypatch.setenv("GITHUB_REPO", "test-owner/test-repo")
+    install_fake_genai(
+        monkeypatch,
+        [
+            fake_interaction(
+                {
+                    **triage_payload(),
+                    "duplicate_candidates": [
+                        {"number": 2, "title": "Should not keep", "reason": "No search"}
+                    ],
+                }
+            )
+        ],
+    )
+
+    unavailable_resp = api_client.post("/api/triage", json={"issue_number": 1})
+    assert unavailable_resp.status_code == 200
+    unavailable_data = unavailable_resp.json()
+    assert unavailable_data["duplicate_search"]["status"] == "unavailable"
+    assert (
+        unavailable_data["duplicate_search"]["message"]
+        == "Duplicate checking could not be completed because GitHub was unavailable."
+    )
+    assert unavailable_data["duplicate_candidates"] == []
+    by_id = {e["step_id"]: e for e in unavailable_data["execution_trace"]}
+    assert by_id["retrieve_related_issues"]["status"] == "failed"
+
+    # Now compare against a completed search with zero other issues.
+    monkeypatch.setattr(main.httpx, "AsyncClient", RecordingAsyncClient)
+    install_fake_genai(monkeypatch, [fake_interaction()])
+    zero_resp = api_client.post("/api/triage", json={"issue_number": 1})
+    assert zero_resp.status_code == 200
+    zero_data = zero_resp.json()
+    assert zero_data["duplicate_search"]["status"] == "completed"
+    assert zero_data["duplicate_search"]["candidates_checked"] == 0
+    assert zero_data["duplicate_candidates"] == []
+
+    # And a partial search when some issue records are malformed.
+    class PartialClient(RecordingAsyncClient):
+        async def get(self, url, headers=None, params=None):
+            if url.endswith("/issues/1"):
+                return FakeResponse({"title": "Crash", "body": "Body", "labels": []})
+            if url.endswith("/issues"):
+                return FakeResponse(
+                    [{"number": 2, "title": "Valid", "body": "Ok"}, {"bad": "entry"}]
+                )
+            return FakeResponse([])
+
+    monkeypatch.setattr(main.httpx, "AsyncClient", PartialClient)
+    install_fake_genai(monkeypatch, [fake_interaction()])
+    partial_resp = api_client.post("/api/triage", json={"issue_number": 1})
+    assert partial_resp.status_code == 200
+    assert partial_resp.json()["duplicate_search"]["status"] == "partial"
