@@ -3,6 +3,7 @@
 All GitHub and Gemini interactions are mocked. No test makes a real network call.
 """
 import asyncio
+import importlib.util
 import json
 import logging
 import os
@@ -1341,3 +1342,42 @@ def test_backup_receives_operator_instruction(monkeypatch):
 
     assert "Operator instruction for this triage request" in interactions.calls[1]["input"]
     assert "Ask for reproduction steps." in interactions.calls[1]["input"]
+
+
+def test_render_external_hostname_is_allowed_and_malicious_hosts_rejected(monkeypatch):
+    render_host = "triagepilot-render.onrender.com"
+    monkeypatch.delenv("ALLOWED_HOSTS", raising=False)
+    monkeypatch.setenv("RENDER_EXTERNAL_HOSTNAME", render_host)
+
+    hosts = main._allowed_hosts()
+    assert render_host in hosts
+    assert "localhost" in hosts
+    assert "127.0.0.1" in hosts
+    assert "testserver" in hosts
+    assert "*" not in hosts
+
+    # Explicit ALLOWED_HOSTS values remain supported alongside RENDER_EXTERNAL_HOSTNAME.
+    monkeypatch.setenv("ALLOWED_HOSTS", "custom.example.com, *")
+    explicit_hosts = main._allowed_hosts()
+    assert "custom.example.com" in explicit_hosts
+    assert render_host in explicit_hosts
+    assert "*" not in explicit_hosts
+
+    # Verify TrustedHostMiddleware on a fresh app instance started with RENDER_EXTERNAL_HOSTNAME.
+    monkeypatch.delenv("ALLOWED_HOSTS", raising=False)
+    spec = importlib.util.spec_from_file_location("main_render_host_test", main.__file__)
+    render_module = importlib.util.module_from_spec(spec)
+    assert spec.loader is not None
+    spec.loader.exec_module(render_module)
+    render_client = TestClient(render_module.app)
+
+    ok_render = render_client.get("/api/health", headers={"Host": render_host})
+    assert ok_render.status_code == 200
+    assert ok_render.json()["status"] == "ok"
+
+    assert render_client.get("/api/health", headers={"Host": "localhost"}).status_code == 200
+    assert render_client.get("/api/health", headers={"Host": "127.0.0.1"}).status_code == 200
+    assert render_client.get("/api/health", headers={"Host": "testserver"}).status_code == 200
+
+    rejected = render_client.get("/api/health", headers={"Host": "evil.example"})
+    assert rejected.status_code == 400

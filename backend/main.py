@@ -1930,12 +1930,18 @@ async def approve_triage(payload: ApproveRequest) -> dict[str, Any]:
 def _allowed_hosts() -> list[str]:
     configured = _split_env_list("ALLOWED_HOSTS")
     hosts = configured or list(_DEFAULT_ALLOWED_HOSTS)
+
+    render_hostname = os.getenv("RENDER_EXTERNAL_HOSTNAME", "").strip()
+    if render_hostname:
+        hosts.append(render_hostname)
+
     cleaned: list[str] = []
     for host in hosts:
         if host == "*" or not re.fullmatch(r"[A-Za-z0-9.-]+", host):
-            logger.warning("Ignoring invalid ALLOWED_HOSTS entry")
+            logger.warning("Ignoring invalid allowed host entry")
             continue
-        cleaned.append(host)
+        if host not in cleaned:
+            cleaned.append(host)
     return cleaned or list(_DEFAULT_ALLOWED_HOSTS)
 
 
