@@ -1,0 +1,22 @@
+# TriagePilot Backend Dependencies
+
+# Core Framework
+# FastAPI 0.168.0 requires Starlette >=1.6.0; this pair is the audited,
+# mutually compatible set used by the application.
+fastapi==0.168.0
+starlette==1.10.0
+pydantic==2.14.4
+uvicorn[standard]==0.32.1
+
+# HTTP Client with H2 support for retry logic
+httpx==0.29.0
+
+# Configuration & Environment (1.2.2 fixes a symlink-following advisory)
+python-dotenv==1.2.4
+
+# AI Integration (Interactions API structured output requires the v3 SDK)
+# Pinned deliberately: 3.9.0 is the verified Interactions API version.
+google-genai==3.9.0
+
+# Testing (optional)
+pytest>=8.3.3,<10  # Optional, use when available
