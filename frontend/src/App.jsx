@@ -7,11 +7,25 @@ import Overview from './components/Overview';
 import RunHistory from './components/RunHistory';
 import Sidebar from './components/Sidebar';
 import Topbar from './components/Topbar';
-import { apiErrorMessage, getHealth, getIssues, requestTriage, submitApproval } from './lib/api';
+import {
+  apiErrorMessage,
+  getHealth,
+  getIssues,
+  requestTriage,
+  submitApproval,
+  WARMUP_THRESHOLD_MS,
+} from './lib/api';
 import {
   computeSessionStats,
   normalizeSeverity,
 } from './lib/dashboard';
+import {
+  clearStoredRuns,
+  loadStoredPreferences,
+  loadStoredRuns,
+  saveStoredPreferences,
+  saveStoredRuns,
+} from './lib/storage';
 import { buildApprovalPayload, normalizeLabels, normalizeTriageResponse } from './lib/triageResult';
 import { applyTriageOutcome, normalizeProviderHealth } from './lib/providers';
 import { viewMeta } from './lib/navigation';
@@ -62,7 +76,14 @@ function sortedRuns(nextRun, previous) {
   return [nextRun, ...previous];
 }
 
-function connectionState(health, queue, refreshing) {
+function connectionState(health, queue, refreshing, warmingUp) {
+  if (warmingUp && (health.status === 'loading' || queue.status === 'loading')) {
+    return {
+      tone: 'accent',
+      label: 'Backend waking up on Render…',
+      detail: 'Cold start in progress. You can wait or click Retry.',
+    };
+  }
   if (refreshing) {
     return {
       tone: 'accent',
@@ -172,6 +193,7 @@ export default function App() {
   const [currentView, setCurrentView] = useState('overview');
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
+  const [warmingUp, setWarmingUp] = useState(false);
   const [health, setHealth] = useState({ status: 'loading', repo: '', error: '' });
   const [providerHealth, setProviderHealth] = useState(null);
   const [queue, setQueue] = useState({
@@ -183,7 +205,8 @@ export default function App() {
   });
   const [selectedIssueNumber, setSelectedIssueNumber] = useState(null);
   const [investigation, setInvestigation] = useState(IDLE_INVESTIGATION);
-  const [runs, setRuns] = useState([]);
+  const [runs, setRuns] = useState(() => loadStoredRuns());
+  const [preferences, setPreferences] = useState(() => loadStoredPreferences());
   const [activeRunId, setActiveRunId] = useState(null);
 
   const mountedRef = useRef(true);
@@ -229,6 +252,17 @@ export default function App() {
     const controller = new AbortController();
     loadAbortRef.current = controller;
 
+    setWarmingUp(false);
+    const markWarmingUp = () => {
+      if (
+        !controller.signal.aborted &&
+        sequence === loadSequenceRef.current &&
+        mountedRef.current
+      ) {
+        setWarmingUp(true);
+      }
+    };
+
     if (initial) {
       setHealth((current) => ({ ...current, status: 'loading', error: '' }));
       setQueue((current) => ({ ...current, status: 'loading', error: '', syncError: '' }));
@@ -237,8 +271,8 @@ export default function App() {
     }
 
     const [healthResult, issuesResult] = await Promise.allSettled([
-      getHealth(controller.signal),
-      getIssues(controller.signal),
+      getHealth(controller.signal, { onSlow: markWarmingUp, slowMs: WARMUP_THRESHOLD_MS }),
+      getIssues(controller.signal, { onSlow: markWarmingUp, slowMs: WARMUP_THRESHOLD_MS }),
     ]);
 
     if (
@@ -248,6 +282,8 @@ export default function App() {
     ) {
       return;
     }
+
+    setWarmingUp(false);
 
     if (healthResult.status === 'fulfilled') {
       const data = healthResult.value && typeof healthResult.value === 'object' ? healthResult.value : {};
@@ -329,15 +365,27 @@ export default function App() {
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, []);
 
+  useEffect(() => {
+    if (runs.length === 0) {
+      clearStoredRuns();
+    } else {
+      saveStoredRuns(runs);
+    }
+  }, [runs]);
+
+  useEffect(() => {
+    saveStoredPreferences(preferences);
+  }, [preferences]);
+
   const navigate = useCallback((nextView) => {
     setCurrentView(nextView);
     setMobileNavOpen(false);
   }, []);
 
   const handleRefresh = useCallback(() => {
-    if (refreshing) return;
+    if (refreshing && !warmingUp) return;
     loadRepository({ initial: false });
-  }, [loadRepository, refreshing]);
+  }, [loadRepository, refreshing, warmingUp]);
 
   const selectIssue = useCallback(
     (issue) => {
@@ -402,8 +450,17 @@ export default function App() {
     }
 
     // Overview and history pass the click event here; only trust a string.
-    const instructionText =
-      typeof instruction === 'string' ? instruction.trim().slice(0, 2000) : '';
+    const baseInstruction =
+      typeof instruction === 'string' ? instruction.trim() : '';
+    const toneGuidance =
+      preferences.replyTone && preferences.replyTone !== 'balanced'
+        ? `Use a ${preferences.replyTone} maintainer reply tone.`
+        : '';
+    const suffixGuidance = preferences.instructionSuffix?.trim() || '';
+    const instructionText = [baseInstruction, toneGuidance, suffixGuidance]
+      .filter(Boolean)
+      .join(' ')
+      .slice(0, 2000);
 
     triageInFlightRef.current = true;
     const requestId = triageSequenceRef.current + 1;
@@ -497,7 +554,20 @@ export default function App() {
     } finally {
       triageInFlightRef.current = false;
     }
-  }, [investigation.status, selectedIssue]);
+  }, [investigation.status, preferences.instructionSuffix, preferences.replyTone, selectedIssue]);
+
+  const handleClearHistory = useCallback(() => {
+    clearStoredRuns();
+    setRuns([]);
+    setActiveRunId(null);
+    setInvestigation((current) =>
+      current.status === 'completed' ? IDLE_INVESTIGATION : current,
+    );
+  }, []);
+
+  const handleUpdatePreferences = useCallback((patch) => {
+    setPreferences((current) => ({ ...current, ...patch }));
+  }, []);
 
   const handleUpdateDraft = useCallback((runId, patch) => {
     setRuns((current) =>
@@ -618,7 +688,7 @@ export default function App() {
   const sessionStats = useMemo(() => computeSessionStats(runs), [runs]);
   const pendingCount = sessionStats.pendingApprovals;
   const agentState = deriveAgentState(investigation, activeRun);
-  const connection = connectionState(health, queue, refreshing);
+  const connection = connectionState(health, queue, refreshing, warmingUp);
   const repo = health.repo || queue.repo || '';
   const approvalSelectedRun =
     activeRun || runs.find((run) => run.approval.status !== 'applied') || null;
@@ -678,6 +748,7 @@ export default function App() {
                 queue={queue}
                 providerHealth={providerHealth}
                 loading={queue.status === 'loading'}
+                warmingUp={warmingUp}
                 refreshing={refreshing}
                 onRunTriage={handleRunTriage}
                 onOpenIssue={selectIssue}
@@ -693,6 +764,7 @@ export default function App() {
                 queue={queue}
                 selectedIssueNumber={selectedIssueNumber}
                 investigationRunning={investigation.status === 'running'}
+                warmingUp={warmingUp}
                 onSelectIssue={selectIssue}
                 onInvestigateManual={handleInvestigateManual}
                 onRefresh={handleRefresh}
@@ -707,6 +779,8 @@ export default function App() {
                 activeRun={activeRun}
                 repo={repo}
                 providerHealth={providerHealth}
+                preferences={preferences}
+                onUpdatePreferences={handleUpdatePreferences}
                 running={investigation.status === 'running'}
                 onRunTriage={handleRunTriage}
                 onUpdateDraft={handleUpdateDraft}
@@ -746,6 +820,7 @@ export default function App() {
                 onOpenRun={handleOpenRun}
                 onNavigate={navigate}
                 onRunTriage={runTriageFromHistory}
+                onClearHistory={handleClearHistory}
                 canRun={canRun}
               />
             ) : null}

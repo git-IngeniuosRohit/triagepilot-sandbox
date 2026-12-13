@@ -22,7 +22,14 @@ function matchesFilter(run, filter) {
   return true;
 }
 
-export default function RunHistory({ runs, onOpenRun, onNavigate, onRunTriage, canRun }) {
+export default function RunHistory({
+  runs,
+  onOpenRun,
+  onNavigate,
+  onRunTriage,
+  onClearHistory,
+  canRun,
+}) {
   const [filter, setFilter] = useState('all');
   const stats = useMemo(() => computeSessionStats(runs), [runs]);
   const filteredRuns = useMemo(
@@ -37,13 +44,13 @@ export default function RunHistory({ runs, onOpenRun, onNavigate, onRunTriage, c
           <span className="eyebrow">Session analytics</span>
           <h2>Every completed run, computed from real results.</h2>
           <p>
-            History lives in browser memory for this session only. It resets on reload because
-            no permanent run store is configured.
+            Completed runs are persisted in browser local storage across reloads and can be
+            cleared at any time.
           </p>
         </div>
         <span className="scope-pill scope-pill--session">
           <Icon name="clock" size={14} />
-          Session history · not persisted
+          Saved in browser storage
         </span>
       </div>
 
@@ -94,14 +101,25 @@ export default function RunHistory({ runs, onOpenRun, onNavigate, onRunTriage, c
                 </span>
               </button>
             ))}
+            {runs.length > 0 && typeof onClearHistory === 'function' ? (
+              <button
+                type="button"
+                className="filter-chip filter-chip--clear"
+                onClick={onClearHistory}
+                data-action="clear-history"
+              >
+                <Icon name="x" size={12} />
+                Clear history
+              </button>
+            ) : null}
           </div>
         </div>
 
         {runs.length === 0 ? (
           <EmptyState
             icon="history"
-            title="No completed runs this session"
-            description="Run an AI triage investigation to populate history. Statistics above are calculated from completed results only."
+            title="No saved runs yet"
+            description="Run an AI triage investigation to populate history. Completed results are saved in your browser's local storage."
             action={
               <button
                 type="button"

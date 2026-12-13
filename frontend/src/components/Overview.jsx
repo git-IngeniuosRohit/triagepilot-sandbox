@@ -92,6 +92,7 @@ export default function Overview({
   queue,
   providerHealth,
   loading,
+  warmingUp = false,
   refreshing,
   onRunTriage,
   onOpenIssue,
@@ -115,6 +116,31 @@ export default function Overview({
 
   return (
     <div className="overview-view">
+      {warmingUp ? (
+        <div
+          className="inline-alert inline-alert--note"
+          role="status"
+          data-testid="backend-warmup-notice"
+        >
+          <Icon name="clock" size={16} />
+          <div>
+            <strong>Backend is waking up on Render...</strong>{' '}
+            <span>
+              Cold starts on the free tier can take several seconds before `/api/health` and
+              `/api/issues` respond.
+            </span>
+          </div>
+          <button
+            type="button"
+            className="button button--secondary button--sm"
+            onClick={onRefresh}
+            data-action="warmup-retry"
+          >
+            <Icon name="refresh" size={14} />
+            Retry
+          </button>
+        </div>
+      ) : null}
       {gemini.notification ? (
         <div
           className={`inline-alert ${
@@ -507,8 +533,8 @@ export default function Overview({
             {runs.length === 0 ? (
               <EmptyState
                 icon="sparkles"
-                title="No completed runs"
-                description="Completed triage runs appear here for this browser session."
+                title="No saved runs yet"
+                description="Completed triage runs are saved in browser storage across reloads."
                 action={
                   <button
                     type="button"

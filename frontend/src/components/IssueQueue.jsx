@@ -21,6 +21,7 @@ export default function IssueQueue({
   queue,
   selectedIssueNumber,
   investigationRunning,
+  warmingUp = false,
   onSelectIssue,
   onInvestigateManual,
   onRefresh,
@@ -87,6 +88,20 @@ export default function IssueQueue({
           </span>
         </div>
       </div>
+
+      {warmingUp ? (
+        <div className="inline-alert inline-alert--note" role="status" data-testid="backend-warmup-notice">
+          <Icon name="clock" size={17} />
+          <div>
+            <strong>Backend is waking up on Render...</strong>
+            <span> Waiting for the initial `/api/issues` response.</span>
+          </div>
+          <button type="button" className="button button--secondary button--sm" onClick={onRefresh}>
+            <Icon name="refresh" size={14} />
+            Retry
+          </button>
+        </div>
+      ) : null}
 
       {isDemo ? (
         <div className="inline-alert inline-alert--warning" role="status">

@@ -32,15 +32,33 @@ function detailMessage(payload, fallback) {
   return fallback;
 }
 
+export const WARMUP_THRESHOLD_MS = 4000;
+
 export async function fetchJson(url, options = {}) {
+  const { onSlow, slowMs = WARMUP_THRESHOLD_MS, ...fetchOptions } = options;
+  let slowTimer = null;
+  if (typeof onSlow === 'function' && slowMs > 0) {
+    slowTimer = setTimeout(() => {
+      try {
+        onSlow();
+      } catch {
+        // Ignore slow-notification callback failures.
+      }
+    }, slowMs);
+  }
+
   let response;
   try {
-    response = await fetch(url, options);
+    response = await fetch(url, fetchOptions);
   } catch (error) {
     if (error && error.name === 'AbortError') {
       throw error;
     }
     throw new ApiError('Unable to reach the TriagePilot backend.', 0, null);
+  } finally {
+    if (slowTimer !== null) {
+      clearTimeout(slowTimer);
+    }
   }
 
   const raw = await response.text();
@@ -74,12 +92,12 @@ export function apiErrorMessage(error) {
   return 'An unexpected error occurred.';
 }
 
-export function getHealth(signal) {
-  return fetchJson('/api/health', { signal });
+export function getHealth(signal, options = {}) {
+  return fetchJson('/api/health', { signal, ...options });
 }
 
-export function getIssues(signal) {
-  return fetchJson('/api/issues', { signal });
+export function getIssues(signal, options = {}) {
+  return fetchJson('/api/issues', { signal, ...options });
 }
 
 export function requestTriage(issueNumber, instruction = '', signal) {
