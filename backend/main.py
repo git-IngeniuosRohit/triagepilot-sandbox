@@ -840,7 +840,7 @@ async def _fetch_github_issue(
 
 async def _fetch_recent_issues(
     repo: str, headers: dict[str, str], exclude_number: Optional[int] = None
-) -> list[dict[str, Any]]:
+) -> tuple[list[dict[str, Any]], bool]:
     url = f"https://api.github.com/repos/{repo}/issues"
     try:
         async with httpx.AsyncClient(timeout=10.0) as client:
@@ -850,17 +850,185 @@ async def _fetch_recent_issues(
                 params={"state": "all", "per_page": 20},
             )
         if resp.status_code >= 400:
-            return []
+            return [], False
         items = resp.json()
         if not isinstance(items, list):
-            return []
-        return [
-            {"number": item["number"], "title": item["title"]}
-            for item in items
-            if "pull_request" not in item and item["number"] != exclude_number
-        ]
+            return [], False
+        return (
+            [
+                {"number": item["number"], "title": item["title"]}
+                for item in items
+                if "pull_request" not in item and item["number"] != exclude_number
+            ],
+            True,
+        )
     except (httpx.HTTPError, KeyError, TypeError, ValueError):
-        return []
+        return [], False
+
+
+async def _fetch_repo_labels(
+    repo: str, headers: dict[str, str]
+) -> tuple[list[str], bool]:
+    """Fetch repository labels; gracefully degrade on failure."""
+    url = f"https://api.github.com/repos/{repo}/labels"
+    try:
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            resp = await client.get(
+                url,
+                headers=headers,
+                params={"per_page": 100},
+            )
+        if resp.status_code >= 400:
+            return [], False
+        items = resp.json()
+        if not isinstance(items, list):
+            return [], False
+        labels: list[str] = []
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            name = item.get("name")
+            if isinstance(name, str) and name.strip():
+                labels.append(name.strip())
+        return labels, True
+    except (httpx.HTTPError, TypeError, ValueError):
+        return [], False
+
+
+async def _fetch_issue_comments(
+    repo: str, headers: dict[str, str], issue_number: int
+) -> tuple[list[dict[str, str]], bool]:
+    """Fetch recent comments on the target issue; gracefully degrade on failure."""
+    url = f"https://api.github.com/repos/{repo}/issues/{issue_number}/comments"
+    try:
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            resp = await client.get(
+                url,
+                headers=headers,
+                params={"per_page": 10},
+            )
+        if resp.status_code >= 400:
+            return [], False
+        items = resp.json()
+        if not isinstance(items, list):
+            return [], False
+        comments: list[dict[str, str]] = []
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            body_text = item.get("body")
+            if not isinstance(body_text, str) or not body_text.strip():
+                continue
+            user = item.get("user")
+            author = (
+                user.get("login")
+                if isinstance(user, dict) and isinstance(user.get("login"), str)
+                else "unknown"
+            )
+            comments.append(
+                {
+                    "user": author,
+                    "body": body_text.strip()[:300],
+                }
+            )
+        return comments, True
+    except (httpx.HTTPError, TypeError, ValueError):
+        return [], False
+
+
+def _self_check_triage_result(
+    result: dict[str, Any],
+    *,
+    issue_number: Optional[int],
+    existing_issue_labels: list[str],
+    repo_labels: list[str],
+    repo_labels_fetched: bool,
+) -> dict[str, Any]:
+    """Deterministically verify labels and duplicate candidates against GitHub context."""
+    existing_lookup = {
+        lbl.strip().lower()
+        for lbl in existing_issue_labels
+        if isinstance(lbl, str) and lbl.strip()
+    }
+    raw_labels = [
+        lbl.strip()
+        for lbl in (result.get("labels") or [])
+        if isinstance(lbl, str) and lbl.strip()
+    ]
+    net_new_labels: list[str] = []
+    removed_existing_labels: list[str] = []
+    seen_new: set[str] = set()
+    seen_removed: set[str] = set()
+
+    for label in raw_labels:
+        key = label.lower()
+        if key in existing_lookup:
+            if key not in seen_removed:
+                seen_removed.add(key)
+                removed_existing_labels.append(label)
+        elif key not in seen_new:
+            seen_new.add(key)
+            net_new_labels.append(label)
+
+    raw_duplicates = list(result.get("duplicate_candidates") or [])
+    filtered_duplicates = [
+        candidate
+        for candidate in raw_duplicates
+        if not (
+            issue_number is not None
+            and isinstance(candidate, dict)
+            and candidate.get("number") == issue_number
+        )
+    ]
+    removed_self_duplicate = len(filtered_duplicates) < len(raw_duplicates)
+
+    new_repo_labels: list[str] = []
+    if repo_labels_fetched:
+        repo_lookup = {
+            lbl.strip().lower()
+            for lbl in repo_labels
+            if isinstance(lbl, str) and lbl.strip()
+        }
+        new_repo_labels = [
+            label for label in net_new_labels if label.lower() not in repo_lookup
+        ]
+
+    notes: list[str] = []
+    if removed_existing_labels:
+        notes.append(
+            f"Filtered {len(removed_existing_labels)} label(s) already on issue #{issue_number}: "
+            + ", ".join(removed_existing_labels)
+            + "."
+        )
+    if removed_self_duplicate:
+        notes.append(f"Removed self-referential duplicate candidate #{issue_number}.")
+    if repo_labels_fetched and new_repo_labels:
+        notes.append(
+            "Proposed label(s) not yet in repository label catalog: "
+            + ", ".join(new_repo_labels)
+            + "."
+        )
+    if not repo_labels_fetched:
+        notes.append("Repository label catalog was unavailable; existing-catalog check skipped.")
+    if not notes:
+        notes.append(
+            "All proposed labels are net-new for this issue and match the repository label catalog."
+        )
+
+    passed = not removed_existing_labels and not removed_self_duplicate
+    return {
+        **result,
+        "labels": net_new_labels,
+        "duplicate_candidates": filtered_duplicates,
+        "already_applied_labels": removed_existing_labels,
+        "self_check": {
+            "passed": passed,
+            "removed_existing_labels": removed_existing_labels,
+            "removed_self_duplicate": removed_self_duplicate,
+            "new_repo_labels": new_repo_labels,
+            "notes": notes,
+        },
+    }
 
 
 def _tokenize(text: str) -> set[str]:
@@ -1206,6 +1374,8 @@ def _call_gemini(
     instruction: Optional[str] = None,
     *,
     model: Optional[str] = None,
+    comments: Optional[list[dict[str, str]]] = None,
+    repo_labels: Optional[list[str]] = None,
 ) -> dict[str, Any]:
     """Call one Gemini provider with timeout and bounded retries.
 
@@ -1228,6 +1398,10 @@ def _call_gemini(
     candidates_text = "\n".join(
         f"- #{item['number']}: {item['title']}" for item in recent_issues[:15]
     )
+    comments_text = "\n".join(
+        f"- @{item['user']}: {item['body']}" for item in (comments or [])[:10]
+    )
+    repo_labels_text = ", ".join((repo_labels or [])[:50])
     prompt = (
         "You are TriagePilot, a GitHub issue triage assistant.\n"
         "Analyze the issue and return one JSON object that matches the provided "
@@ -1238,6 +1412,13 @@ def _call_gemini(
         f"{candidates_text or '(none provided)'}\n\n"
         "Only use issue numbers from the recent issues list for duplicate_candidates."
     )
+    if comments_text:
+        prompt += f"\n\nRecent issue comments (excerpts):\n{comments_text}"
+    if repo_labels_text:
+        prompt += (
+            f"\n\nExisting repository labels: {repo_labels_text}\n"
+            "Prefer matching existing repository labels where appropriate."
+        )
     if instruction_text:
         prompt += (
             "\n\nOperator instruction for this triage request:\n"
@@ -1386,6 +1567,9 @@ def _call_gemini_with_failover(
     body: str,
     recent_issues: list[dict[str, Any]],
     instruction: Optional[str] = None,
+    *,
+    comments: Optional[list[dict[str, str]]] = None,
+    repo_labels: Optional[list[str]] = None,
 ) -> dict[str, Any]:
     """Try the primary Gemini project, then the independent backup once.
 
@@ -1401,13 +1585,18 @@ def _call_gemini_with_failover(
 
     if primary.configured:
         try:
+            kwargs: dict[str, Any] = {"model": primary.model}
+            if comments is not None:
+                kwargs["comments"] = comments
+            if repo_labels is not None:
+                kwargs["repo_labels"] = repo_labels
             result = _call_gemini(
                 title,
                 body,
                 recent_issues,
                 primary.api_key,
                 instruction,
-                model=primary.model,
+                **kwargs,
             )
         except GeminiError as exc:
             primary_error = exc
@@ -1435,13 +1624,18 @@ def _call_gemini_with_failover(
 
     if backup.configured and not backup.duplicate_of_primary:
         try:
+            kwargs = {"model": backup.model}
+            if comments is not None:
+                kwargs["comments"] = comments
+            if repo_labels is not None:
+                kwargs["repo_labels"] = repo_labels
             result = _call_gemini(
                 title,
                 body,
                 recent_issues,
                 backup.api_key,
                 instruction,
-                model=backup.model,
+                **kwargs,
             )
         except GeminiError as exc:
             backup_category = _provider_failure_category(exc)
@@ -1692,6 +1886,11 @@ async def triage_issue(
     body = payload.body or ""
     instruction = (payload.instruction or "").strip()
     recent_issues: list[dict[str, Any]] = []
+    existing_issue_labels: list[str] = []
+    repo_labels: list[str] = []
+    repo_labels_fetched = False
+    issue_comments: list[dict[str, str]] = []
+    tool_trace: list[dict[str, str]] = []
 
     if payload.issue_number is not None:
         _ensure_issue_allowed(payload.issue_number)
@@ -1699,33 +1898,183 @@ async def triage_issue(
         issue = await _fetch_github_issue(repo, headers, payload.issue_number)
         title = issue.get("title") or title
         body = issue.get("body") or ""
-        recent_issues = await _fetch_recent_issues(
-            repo, headers, exclude_number=payload.issue_number
+        existing_issue_labels = [
+            lbl["name"].strip()
+            for lbl in issue.get("labels", [])
+            if isinstance(lbl, dict) and isinstance(lbl.get("name"), str) and lbl["name"].strip()
+        ]
+        tool_trace.append(
+            {
+                "tool": "github.get_issue",
+                "purpose": "Fetch target issue title, body, and existing labels",
+                "status": "ok",
+                "detail": (
+                    f"Issue #{payload.issue_number} retrieved "
+                    f"({len(existing_issue_labels)} existing label(s))."
+                ),
+            }
+        )
+        (
+            (recent_issues, recent_issues_ok),
+            (repo_labels, repo_labels_fetched),
+            (issue_comments, comments_fetched),
+        ) = await asyncio.gather(
+            _fetch_recent_issues(repo, headers, exclude_number=payload.issue_number),
+            _fetch_repo_labels(repo, headers),
+            _fetch_issue_comments(repo, headers, payload.issue_number),
+        )
+        tool_trace.extend(
+            [
+                {
+                    "tool": "github.list_recent_issues",
+                    "purpose": "Fetch nearby repository issues for duplicate detection",
+                    "status": "ok" if recent_issues_ok else "degraded",
+                    "detail": (
+                        f"Loaded {len(recent_issues)} nearby issue(s)."
+                        if recent_issues_ok
+                        else "Nearby issues unavailable; continued without duplicate context."
+                    ),
+                },
+                {
+                    "tool": "github.list_repo_labels",
+                    "purpose": "Fetch repository label catalog for grounding",
+                    "status": "ok" if repo_labels_fetched else "degraded",
+                    "detail": (
+                        f"Loaded {len(repo_labels)} repository label(s)."
+                        if repo_labels_fetched
+                        else "Repository label catalog unavailable; continued gracefully."
+                    ),
+                },
+                {
+                    "tool": "github.list_issue_comments",
+                    "purpose": "Fetch recent comments on the target issue",
+                    "status": "ok" if comments_fetched else "degraded",
+                    "detail": (
+                        f"Loaded {len(issue_comments)} recent comment(s)."
+                        if comments_fetched
+                        else "Issue comments unavailable; continued gracefully."
+                    ),
+                },
+            ]
         )
     elif os.getenv("GITHUB_REPO", "").strip():
         headers, repo = _get_headers(require_token=False)
-        recent_issues = await _fetch_recent_issues(repo, headers)
+        (recent_issues, recent_issues_ok), (repo_labels, repo_labels_fetched) = (
+            await asyncio.gather(
+                _fetch_recent_issues(repo, headers),
+                _fetch_repo_labels(repo, headers),
+            )
+        )
+        tool_trace.extend(
+            [
+                {
+                    "tool": "github.list_recent_issues",
+                    "purpose": "Fetch nearby repository issues for duplicate detection",
+                    "status": "ok" if recent_issues_ok else "degraded",
+                    "detail": (
+                        f"Loaded {len(recent_issues)} nearby issue(s)."
+                        if recent_issues_ok
+                        else "Nearby issues unavailable; continued without duplicate context."
+                    ),
+                },
+                {
+                    "tool": "github.list_repo_labels",
+                    "purpose": "Fetch repository label catalog for grounding",
+                    "status": "ok" if repo_labels_fetched else "degraded",
+                    "detail": (
+                        f"Loaded {len(repo_labels)} repository label(s)."
+                        if repo_labels_fetched
+                        else "Repository label catalog unavailable; continued gracefully."
+                    ),
+                },
+            ]
+        )
+
+    def _finalize_triage(raw_result: dict[str, Any]) -> dict[str, Any]:
+        checked = _self_check_triage_result(
+            raw_result,
+            issue_number=payload.issue_number,
+            existing_issue_labels=existing_issue_labels,
+            repo_labels=repo_labels,
+            repo_labels_fetched=repo_labels_fetched,
+        )
+        trace = [
+            *tool_trace,
+            {
+                "tool": "triage.self_check",
+                "purpose": "Filter already-applied labels and self-referential duplicates",
+                "status": "ok",
+                "detail": " ".join(checked["self_check"]["notes"]),
+            },
+        ]
+        return _with_issue_number({**checked, "tool_trace": trace}, payload.issue_number)
 
     # This header is a local debugging aid only; deployment must opt in.
     if x_force_fallback == "1" and _env_bool("ALLOW_FORCE_FALLBACK", False):
-        return _with_issue_number(
+        tool_trace.append(
+            {
+                "tool": "triage.rule_fallback",
+                "purpose": "Run deterministic keyword triage (forced for testing)",
+                "status": "ok",
+                "detail": "Returned rule-based triage.",
+            }
+        )
+        return _finalize_triage(
             _rule_based_triage(
                 title, body, recent_issues, reason="forced_for_testing"
-            ),
-            payload.issue_number,
+            )
         )
 
     # Call Gemini with provider failover: primary first, then backup once.
     try:
+        failover_kwargs: dict[str, Any] = {}
+        if issue_comments:
+            failover_kwargs["comments"] = issue_comments
+        if repo_labels:
+            failover_kwargs["repo_labels"] = repo_labels
         result = await asyncio.to_thread(
-            _call_gemini_with_failover, title, body, recent_issues, instruction
+            _call_gemini_with_failover,
+            title,
+            body,
+            recent_issues,
+            instruction,
+            **failover_kwargs,
         )
+        if result.get("ai_source") == "backup":
+            primary_cat = (result.get("primary_failure") or {}).get(
+                "category", "unavailable"
+            )
+            tool_trace.append(
+                {
+                    "tool": "gemini.interactions.create",
+                    "purpose": "Run structured AI triage on Primary Gemini",
+                    "status": "failed",
+                    "detail": f"Primary Gemini failed ({primary_cat}).",
+                }
+            )
+            tool_trace.append(
+                {
+                    "tool": "gemini.interactions.create",
+                    "purpose": "Failover structured AI triage to Backup Gemini",
+                    "status": "ok",
+                    "detail": f"Model {result.get('model') or DEFAULT_GEMINI_MODEL} returned structured JSON.",
+                }
+            )
+        else:
+            tool_trace.append(
+                {
+                    "tool": "gemini.interactions.create",
+                    "purpose": "Run structured AI triage on Primary Gemini",
+                    "status": "ok",
+                    "detail": f"Model {result.get('model') or DEFAULT_GEMINI_MODEL} returned structured JSON.",
+                }
+            )
         logger.info(
             "Triage request processed for issue #%s via %s",
             payload.issue_number,
             result.get("provider_label", "Gemini"),
         )
-        return _with_issue_number(result, payload.issue_number)
+        return _finalize_triage(result)
     except GeminiAllProvidersFailed as exc:
         _provider_health.set_fallback_active()
         backup_config = _gemini_provider_configs()[1]
@@ -1745,6 +2094,24 @@ async def triage_issue(
             "using rule-based fallback",
             exc.primary_failure,
             exc.backup_failure,
+        )
+        tool_trace.append(
+            {
+                "tool": "gemini.interactions.create",
+                "purpose": "Run structured AI triage via Gemini",
+                "status": "failed",
+                "detail": (
+                    f"Primary failed ({exc.primary_failure}); backup ({exc.backup_failure})."
+                ),
+            }
+        )
+        tool_trace.append(
+            {
+                "tool": "triage.rule_fallback",
+                "purpose": "Generate deterministic rule-based fallback triage",
+                "status": "ok",
+                "detail": "Returned rule-based triage (no AI content).",
+            }
         )
         result = _rule_based_triage(
             title, body, recent_issues, reason=fallback_reason
@@ -1774,7 +2141,7 @@ async def triage_issue(
                 ),
             }
         )
-        return _with_issue_number(result, payload.issue_number)
+        return _finalize_triage(result)
     except GeminiQuotaError as exc:
         _provider_health.set_fallback_active()
         fallback_reason = "gemini_quota_exhausted"
@@ -1800,6 +2167,22 @@ async def triage_issue(
             err_msg,
         )
 
+    tool_trace.append(
+        {
+            "tool": "gemini.interactions.create",
+            "purpose": "Run structured AI triage via Gemini",
+            "status": "failed",
+            "detail": f"Gemini fallback triggered ({fallback_reason}).",
+        }
+    )
+    tool_trace.append(
+        {
+            "tool": "triage.rule_fallback",
+            "purpose": "Generate deterministic rule-based fallback triage",
+            "status": "ok",
+            "detail": "Returned rule-based triage (no AI content).",
+        }
+    )
     result = _rule_based_triage(title, body, recent_issues, reason=fallback_reason)
     result.update(
         {
@@ -1813,7 +2196,7 @@ async def triage_issue(
             "backup_failure": None,
         }
     )
-    return _with_issue_number(result, payload.issue_number)
+    return _finalize_triage(result)
 
 
 @app.post(
