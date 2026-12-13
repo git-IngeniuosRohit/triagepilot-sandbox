@@ -1,0 +1,8 @@
+{
+  "rewrites": [
+    {
+      "source": "/api/:path*",
+      "destination": "https://triagepilot-api-tkld.onrender.com/api/:path*"
+    }
+  ]
+}
