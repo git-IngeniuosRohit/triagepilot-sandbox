@@ -379,6 +379,33 @@ export default function ApprovalCenter({
                   </div>
                 ) : null}
 
+                {selectedRun.result.self_check ||
+                (Array.isArray(selectedRun.result.already_applied_labels) &&
+                  selectedRun.result.already_applied_labels.length > 0) ? (
+                  <div
+                    className="inline-alert inline-alert--note"
+                    data-testid="approval-self-check"
+                  >
+                    <Icon name="shield" size={16} />
+                    <div>
+                      <strong>Self-check verification.</strong>{' '}
+                      <span>
+                        {(selectedRun.result.self_check?.removed_existing_labels?.length ||
+                          selectedRun.result.already_applied_labels?.length) > 0
+                          ? `Filtered already-applied label(s): ${(
+                              selectedRun.result.self_check?.removed_existing_labels ||
+                              selectedRun.result.already_applied_labels
+                            ).join(', ')}. Only net-new labels are queued below.`
+                          : selectedRun.result.self_check?.notes?.[0] ||
+                            'Proposed labels and duplicate candidates passed deterministic verification.'}
+                        {selectedRun.result.self_check?.new_repo_labels?.length
+                          ? ` New repository label(s) to create on apply: ${selectedRun.result.self_check.new_repo_labels.join(', ')}.`
+                          : ''}
+                      </span>
+                    </div>
+                  </div>
+                ) : null}
+
                 <div className="proposal-fields">
                   <section className="result-section" aria-labelledby="approval-labels-title">
                     <div className="result-section__heading">

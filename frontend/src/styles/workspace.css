@@ -1520,3 +1520,172 @@
   from { opacity: 0; }
   to { opacity: 1; }
 }
+
+/* ---------- Pre-dispatch execution plan & tone preference ---------- */
+
+.command-prefs {
+  margin-bottom: 12px;
+}
+
+.command-prefs .field-label {
+  margin-top: 2px;
+}
+
+.command-prefs__select {
+  padding: 7px 10px;
+  font-size: 11px;
+}
+
+.execution-plan {
+  margin: 0 0 13px;
+  padding: 11px 12px;
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  background: rgba(3, 8, 14, 0.34);
+}
+
+.execution-plan__header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+
+.execution-plan__tag {
+  padding: 2px 7px;
+  border: 1px solid rgba(94, 234, 212, 0.2);
+  border-radius: 999px;
+  color: var(--accent);
+  font-size: 8.5px;
+  font-weight: 650;
+}
+
+.execution-plan__list {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.execution-plan__list li {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.execution-plan__list strong {
+  color: var(--text-soft);
+  font-size: 10px;
+  font-weight: 620;
+}
+
+.execution-plan__list span {
+  color: var(--muted);
+  font-size: 9.5px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+/* ---------- Real backend tool_trace & self_check ---------- */
+
+.activity-timeline-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.tool-trace-panel,
+.self-check-summary {
+  padding: 14px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: rgba(3, 8, 14, 0.3);
+}
+
+.tool-trace-panel__header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 10px;
+}
+
+.tool-trace-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.tool-trace-item {
+  padding: 9px 11px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: rgba(10, 18, 28, 0.55);
+}
+
+.tool-trace-item__top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.tool-trace-item__top code {
+  font-size: 10px;
+  color: var(--accent);
+}
+
+.tool-trace-status {
+  padding: 2px 7px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  font-size: 8.5px;
+  font-weight: 700;
+  text-transform: uppercase;
+}
+
+.tool-trace-status--ok {
+  border-color: rgba(52, 211, 153, 0.22);
+  background: rgba(52, 211, 153, 0.08);
+  color: #86efac;
+}
+
+.tool-trace-status--degraded {
+  border-color: rgba(251, 191, 36, 0.24);
+  background: rgba(251, 191, 36, 0.08);
+  color: #fcd34d;
+}
+
+.tool-trace-status--failed {
+  border-color: rgba(251, 113, 133, 0.24);
+  background: rgba(251, 113, 133, 0.08);
+  color: #fda4af;
+}
+
+.tool-trace-item__purpose {
+  margin: 4px 0 0;
+  color: var(--text-soft);
+  font-size: 10.5px;
+  font-weight: 550;
+}
+
+.tool-trace-item__detail {
+  margin: 2px 0 0;
+  color: var(--muted);
+  font-size: 10px;
+  line-height: 1.45;
+}
+
+.self-check-notes {
+  margin: 0;
+  padding-left: 16px;
+  color: var(--muted);
+  font-size: 10.5px;
+  line-height: 1.55;
+}

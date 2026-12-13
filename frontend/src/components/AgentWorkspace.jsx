@@ -159,9 +159,9 @@ function WorkspaceRunning({ issue, startedAt }) {
   );
 }
 
-function WorkspaceFailed({ error, issue, onRunTriage, disabled }) {
+function WorkspaceFailed({ error, issue, onRunTriage, onNavigate, disabled }) {
   return (
-    <div className="investigation-failed" role="alert">
+    <div className="investigation-failed" role="alert" data-testid="workspace-failed">
       <AgentOrb state="failed" size="lg" />
       <span className="eyebrow">Request failed</span>
       <h3>The investigation could not complete.</h3>
@@ -172,16 +172,26 @@ function WorkspaceFailed({ error, issue, onRunTriage, disabled }) {
           <p>{error || 'The triage request failed without an error message.'}</p>
         </div>
       </div>
-      <button
-        type="button"
-        className="button button--primary"
-        onClick={onRunTriage}
-        disabled={disabled}
-        data-action="retry-triage"
-      >
-        <Icon name="refresh" size={16} />
-        Retry issue #{issue.number}
-      </button>
+      <div className="investigation-idle__actions">
+        <button
+          type="button"
+          className="button button--primary"
+          onClick={onRunTriage}
+          disabled={disabled}
+          data-action="retry-triage"
+        >
+          <Icon name="refresh" size={16} />
+          Retry issue #{issue.number}
+        </button>
+        <button
+          type="button"
+          className="button button--secondary"
+          onClick={() => onNavigate('queue')}
+          data-action="clear-failed-issue"
+        >
+          Browse issue queue
+        </button>
+      </div>
     </div>
   );
 }
@@ -222,6 +232,18 @@ function EvidencePanel({ run }) {
           <dt>Labels returned</dt>
           <dd>{labels.length ? labels.join(', ') : 'None'}</dd>
         </div>
+        {Array.isArray(result.already_applied_labels) && result.already_applied_labels.length > 0 ? (
+          <div>
+            <dt>Already on issue</dt>
+            <dd>Filtered {result.already_applied_labels.join(', ')} to avoid redundant writes</dd>
+          </div>
+        ) : null}
+        {result.self_check?.notes?.length ? (
+          <div>
+            <dt>Self-check</dt>
+            <dd>{result.self_check.notes.join(' ')}</dd>
+          </div>
+        ) : null}
         <div>
           <dt>Duplicate signals</dt>
           <dd>
@@ -520,10 +542,59 @@ function WorkspaceResult({ run, issue, repo, onUpdateDraft, onNavigate, onRunTri
   );
 }
 
+function ExecutionPlan({ issue, instruction, preferences }) {
+  const trimmed = typeof instruction === 'string' ? instruction.trim() : '';
+  const tone = preferences?.replyTone && preferences.replyTone !== 'balanced'
+    ? preferences.replyTone
+    : null;
+  const suffix = preferences?.instructionSuffix?.trim() || '';
+
+  return (
+    <div className="execution-plan" data-testid="execution-plan">
+      <div className="execution-plan__header">
+        <span className="eyebrow">Pre-dispatch plan</span>
+        <span className="execution-plan__tag">4 real steps</span>
+      </div>
+      <ol className="execution-plan__list">
+        <li>
+          <strong>1. Fetch GitHub context</strong>
+          <span>
+            Read issue #{issue.number}, recent comments, nearby issues, and repository labels so
+            triage grounds duplicates and skips already-applied labels.
+          </span>
+        </li>
+        <li>
+          <strong>2. Structured Gemini triage</strong>
+          <span>
+            {trimmed
+              ? `Apply instruction: "${trimmed.slice(0, 90)}${trimmed.length > 90 ? '…' : ''}"`
+              : 'Run Primary Gemini (with single-hop Backup failover) for severity, labels, duplicates, and reply draft.'}
+            {tone ? ` Tone preference: ${tone}.` : ''}
+            {suffix ? ` Saved guidance: "${suffix.slice(0, 60)}${suffix.length > 60 ? '…' : ''}"` : ''}
+          </span>
+        </li>
+        <li>
+          <strong>3. Deterministic self-check</strong>
+          <span>
+            Filter redundant labels already on #{issue.number}, remove self-referential duplicates,
+            and flag net-new repository labels.
+          </span>
+        </li>
+        <li>
+          <strong>4. Human approval gate</strong>
+          <span>Review and edit exact labels and reply; no GitHub write runs until confirmed.</span>
+        </li>
+      </ol>
+    </div>
+  );
+}
+
 function IssueBrief({
   issue,
   repo,
   instruction,
+  preferences,
+  onUpdatePreferences,
   onInstructionChange,
   onRunTriage,
   onInspect,
@@ -628,7 +699,7 @@ function IssueBrief({
         </div>
         <label className="field-label" htmlFor="agent-instruction">
           What should the agent focus on?
-          <span>Optional. Max 2,000 characters; stored only for this session.</span>
+          <span>Optional. Max 2,000 characters; guides the investigation without changing target issue.</span>
         </label>
         <textarea
           id="agent-instruction"
@@ -653,6 +724,27 @@ function IssueBrief({
             </button>
           ))}
         </div>
+        {typeof onUpdatePreferences === 'function' ? (
+          <div className="command-prefs">
+            <label className="field-label" htmlFor="reply-tone-pref">
+              Saved reply tone
+              <span>Saved in browser storage across reloads.</span>
+            </label>
+            <select
+              id="reply-tone-pref"
+              className="text-input command-prefs__select"
+              value={preferences?.replyTone || 'balanced'}
+              onChange={(event) => onUpdatePreferences({ replyTone: event.target.value })}
+              disabled={running}
+            >
+              <option value="balanced">Balanced (default)</option>
+              <option value="concise">Concise</option>
+              <option value="empathetic">Empathetic</option>
+              <option value="technical">Technical</option>
+            </select>
+          </div>
+        ) : null}
+        <ExecutionPlan issue={issue} instruction={instruction} preferences={preferences} />
         <button
           type="button"
           className="button button--primary button--lg button--full command-panel__run"
@@ -753,6 +845,8 @@ export default function AgentWorkspace({
   activeRun,
   repo,
   providerHealth,
+  preferences,
+  onUpdatePreferences,
   running,
   onRunTriage,
   onUpdateDraft,
@@ -799,6 +893,8 @@ export default function AgentWorkspace({
           issue={selectedIssue}
           repo={repo}
           instruction={instruction}
+          preferences={preferences}
+          onUpdatePreferences={onUpdatePreferences}
           onInstructionChange={setInstruction}
           onRunTriage={() => onRunTriage(instruction)}
           onInspect={() => setDrawerOpen(true)}
@@ -832,6 +928,7 @@ export default function AgentWorkspace({
               error={investigation.error}
               issue={selectedIssue}
               onRunTriage={() => onRunTriage(instruction)}
+              onNavigate={onNavigate}
               disabled={running}
             />
           ) : showResult ? (
