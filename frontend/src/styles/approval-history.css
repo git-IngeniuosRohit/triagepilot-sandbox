@@ -316,6 +316,8 @@
 }
 
 .execution-panel {
+  min-width: 0;
+  max-width: 100%;
   padding: 18px;
 }
 
@@ -354,7 +356,9 @@
 .execution-action {
   display: flex;
   align-items: flex-start;
+  flex-wrap: wrap;
   gap: 8px;
+  min-width: 0;
   padding: 10px;
   border: 1px solid var(--border);
   border-radius: 8px;
@@ -412,6 +416,8 @@
 }
 
 .review-queue {
+  min-width: 0;
+  max-width: 100%;
   padding: 18px;
 }
 
@@ -419,9 +425,16 @@
   display: flex;
   flex-direction: column;
   gap: 3px;
+  min-width: 0;
+  max-width: 100%;
   margin: 0;
   padding: 0;
   list-style: none;
+}
+
+.proposal-queue li {
+  min-width: 0;
+  max-width: 100%;
 }
 
 .proposal-queue__item {
@@ -503,6 +516,11 @@
   border-bottom: 1px solid var(--border);
 }
 
+.history-toolbar > div:first-child {
+  min-width: 0;
+  max-width: 100%;
+}
+
 .history-toolbar h3 {
   color: var(--text);
   font-size: 16px;
@@ -513,7 +531,9 @@
   display: flex;
   align-items: center;
   flex-wrap: wrap;
-  gap: 3px;
+  gap: 4px;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .history-table {

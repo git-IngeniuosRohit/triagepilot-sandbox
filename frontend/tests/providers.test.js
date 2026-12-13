@@ -186,3 +186,22 @@ test('derives per-run source labels, including honest fallback', () => {
     model: null,
   });
 });
+
+test('resets backup status from active back to ready when primary handles next request', () => {
+  const afterBackup = applyTriageOutcome(HEALTH, {
+    fallback_used: false,
+    ai_source: 'backup',
+    model: 'gemini-3.9-flash',
+    primary_failure: { category: 'unavailable' },
+  });
+  assert.equal(afterBackup.backup.status, 'active');
+
+  const afterPrimary = applyTriageOutcome(afterBackup, {
+    fallback_used: false,
+    ai_source: 'primary',
+    model: 'gemini-3.8-flash',
+  });
+  assert.equal(afterPrimary.primary.status, 'healthy');
+  assert.equal(afterPrimary.backup.status, 'configured');
+  assert.equal(afterPrimary.active.provider, 'primary');
+});

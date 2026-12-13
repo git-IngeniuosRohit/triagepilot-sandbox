@@ -1127,6 +1127,8 @@ def test_primary_success_does_not_call_backup(monkeypatch):
 
 
 def test_primary_quota_failure_switches_to_backup_exactly_once(monkeypatch):
+    sleeps = []
+    monkeypatch.setattr(main.time, "sleep", sleeps.append)
     enable_backup(monkeypatch)
     created, interactions = install_fake_genai(
         monkeypatch, [quota_error(), fake_interaction()]
@@ -1139,6 +1141,7 @@ def test_primary_quota_failure_switches_to_backup_exactly_once(monkeypatch):
         os.environ["GEMINI_BACKUP_API_KEY"],
     ]
     assert len(interactions.calls) == 2
+    assert sleeps == []
     assert interactions.calls[1]["model"] == "gemini-3.9-flash"
     assert result["ai_source"] == "backup"
     assert result["provider_label"] == "Gemini Backup"
@@ -1150,23 +1153,109 @@ def test_primary_quota_failure_switches_to_backup_exactly_once(monkeypatch):
     )
 
 
-def test_primary_transient_failure_retries_then_switches_to_backup(monkeypatch):
+@pytest.mark.parametrize("timeout_kind", ["httpx", "sdk"])
+def test_primary_timeout_immediately_triggers_backup(monkeypatch, timeout_kind):
     sleeps = []
     monkeypatch.setattr(main.time, "sleep", sleeps.append)
     enable_backup(monkeypatch)
-    _, interactions = install_fake_genai(
+    if timeout_kind == "httpx":
+        timeout_exc = httpx.ReadTimeout("timed out")
+    else:
+        request = httpx.Request("POST", "https://example.test/v1/interactions")
+        timeout_exc = genai_interaction_errors.APITimeoutError(request=request)
+
+    created, interactions = install_fake_genai(
         monkeypatch,
-        [httpx.ReadTimeout("timed out")] * (1 + main.MAX_GEMINI_RETRIES)
-        + [fake_interaction()],
+        [timeout_exc, fake_interaction()],
     )
 
     result = main._call_gemini_with_failover("Crash", "Details", [], None)
 
-    assert len(interactions.calls) == 1 + main.MAX_GEMINI_RETRIES + 1
-    assert sleeps == [2.0, 4.0, 8.0]
+    assert created["api_keys"] == [
+        os.environ["GEMINI_API_KEY"],
+        os.environ["GEMINI_BACKUP_API_KEY"],
+    ]
+    assert len(interactions.calls) == 2
+    assert sleeps == []
     assert result["ai_source"] == "backup"
+    assert result["model"] == "gemini-3.9-flash"
     assert result["fallback_used"] is False
     assert result["primary_failure"]["category"] == "unavailable"
+
+
+def test_primary_503_immediately_triggers_backup(monkeypatch):
+    sleeps = []
+    monkeypatch.setattr(main.time, "sleep", sleeps.append)
+    enable_backup(monkeypatch)
+    error_503 = main.genai_errors.ServerError(
+        503,
+        {"error": {"message": "gemini-3.8-flash is currently experiencing high demand"}},
+    )
+    backup_payload = {
+        "summary": "Backup provider analyzed the 503 failover request.",
+        "severity": "medium",
+        "labels": ["bug"],
+        "duplicate_candidates": [],
+        "reply_draft": "Backup analysis ready for review.",
+    }
+    created, interactions = install_fake_genai(
+        monkeypatch, [error_503, fake_interaction(backup_payload)]
+    )
+
+    result = main._call_gemini_with_failover("Crash", "Details", [], None)
+
+    assert created["api_keys"] == [
+        os.environ["GEMINI_API_KEY"],
+        os.environ["GEMINI_BACKUP_API_KEY"],
+    ]
+    assert len(interactions.calls) == 2
+    assert sleeps == []
+    assert result["ai_source"] == "backup"
+    assert result["provider_label"] == "Gemini Backup"
+    assert result["model"] == "gemini-3.9-flash"
+    assert result["summary"] == backup_payload["summary"]
+    assert result["fallback_used"] is False
+    assert result["primary_failure"]["category"] == "unavailable"
+
+
+def test_backup_tried_at_most_once_on_transient_failure(monkeypatch):
+    sleeps = []
+    monkeypatch.setattr(main.time, "sleep", sleeps.append)
+    monkeypatch.setenv("GITHUB_REPO", "")
+    enable_backup(monkeypatch)
+    error_503 = main.genai_errors.ServerError(
+        503, {"error": {"message": "temporarily unavailable"}}
+    )
+    _, interactions = install_fake_genai(monkeypatch, [error_503, error_503])
+
+    result = asyncio.run(
+        main.triage_issue(
+            main.TriageRequest(title="Database crash", body="It crashes."),
+            None,
+        )
+    )
+
+    assert len(interactions.calls) == 2
+    assert sleeps == []
+    assert result["fallback_used"] is True
+    assert result["fallback_reason"] == "gemini_all_providers_failed"
+    assert result["ai_source"] == "fallback"
+
+
+def test_provider_timeouts_can_be_configured_via_env(monkeypatch):
+    monkeypatch.setenv("GEMINI_PRIMARY_TIMEOUT_SECONDS", "18.5")
+    monkeypatch.setenv("GEMINI_BACKUP_TIMEOUT_SECONDS", "22.0")
+    enable_backup(monkeypatch)
+    _, interactions = install_fake_genai(
+        monkeypatch,
+        [httpx.ReadTimeout("timed out"), fake_interaction()],
+    )
+
+    result = main._call_gemini_with_failover("Crash", "Details", [], None)
+
+    assert result["ai_source"] == "backup"
+    assert interactions.calls[0]["timeout"] == 18.5
+    assert interactions.calls[1]["timeout"] == 22.0
 
 
 def test_invalid_primary_credentials_switch_to_backup(monkeypatch):
@@ -1328,6 +1417,25 @@ def test_health_reflects_backup_active_after_quota_failover(monkeypatch):
     assert health["active"]["provider"] == "backup"
     assert health["active"]["label"] == "Gemini Backup"
     assert health["notification"]["id"] == "backup-active-quota"
+
+
+def test_health_resets_backup_to_ready_when_primary_recovers(monkeypatch):
+    monkeypatch.setenv("GITHUB_REPO", "")
+    enable_backup(monkeypatch)
+    install_fake_genai(
+        monkeypatch,
+        [quota_error(), fake_interaction(), fake_interaction()],
+    )
+
+    api_client.post("/api/triage", json={"title": "Crash 1", "body": "First"})
+    during_backup = api_client.get("/api/health").json()["gemini"]
+    assert during_backup["backup"]["status"] == "active"
+
+    api_client.post("/api/triage", json={"title": "Crash 2", "body": "Second"})
+    recovered = api_client.get("/api/health").json()["gemini"]
+    assert recovered["primary"]["status"] == "healthy"
+    assert recovered["backup"]["status"] == "configured"
+    assert recovered["active"]["provider"] == "primary"
 
 
 def test_backup_receives_operator_instruction(monkeypatch):

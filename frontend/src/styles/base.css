@@ -62,6 +62,8 @@
 
 html {
   min-width: 320px;
+  max-width: 100%;
+  overflow-x: clip;
   background: var(--bg);
   scroll-behavior: smooth;
 }
@@ -69,7 +71,9 @@ html {
 body {
   margin: 0;
   min-width: 320px;
+  max-width: 100%;
   min-height: 100vh;
+  overflow-x: clip;
   background:
     radial-gradient(ellipse 46rem 28rem at 8% -10%, rgba(45, 212, 191, 0.075), transparent 68%),
     radial-gradient(ellipse 40rem 28rem at 100% 0%, rgba(99, 102, 241, 0.06), transparent 70%),

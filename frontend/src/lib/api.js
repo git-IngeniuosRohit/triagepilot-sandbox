@@ -8,8 +8,12 @@ export class ApiError extends Error {
 }
 
 function detailMessage(payload, fallback) {
-  if (typeof payload === 'string' && payload.trim()) {
-    return payload.trim();
+  if (typeof payload === 'string') {
+    const trimmed = payload.trim();
+    if (!trimmed || /^<(?:!doctype|html)\b/i.test(trimmed)) {
+      return fallback;
+    }
+    return trimmed.slice(0, 300);
   }
 
   if (payload && typeof payload.detail === 'string' && payload.detail.trim()) {
@@ -92,12 +96,29 @@ export function apiErrorMessage(error) {
   return 'An unexpected error occurred.';
 }
 
+export const DEFAULT_PRODUCTION_API_BASE_URL =
+  'https://triagepilot-api-tkld.onrender.com';
+
+export function resolveApiUrl(path, { env = import.meta.env } = {}) {
+  const configured =
+    typeof env?.VITE_API_BASE_URL === 'string'
+      ? env.VITE_API_BASE_URL.trim()
+      : '';
+  if (configured) {
+    return `${configured.replace(/\/+$/, '')}${path}`;
+  }
+  if (env?.PROD) {
+    return `${DEFAULT_PRODUCTION_API_BASE_URL}${path}`;
+  }
+  return path;
+}
+
 export function getHealth(signal, options = {}) {
-  return fetchJson('/api/health', { signal, ...options });
+  return fetchJson(resolveApiUrl('/api/health'), { signal, ...options });
 }
 
 export function getIssues(signal, options = {}) {
-  return fetchJson('/api/issues', { signal, ...options });
+  return fetchJson(resolveApiUrl('/api/issues'), { signal, ...options });
 }
 
 export function requestTriage(issueNumber, instruction = '', signal) {
@@ -108,7 +129,7 @@ export function requestTriage(issueNumber, instruction = '', signal) {
     body.instruction = trimmedInstruction;
   }
 
-  return fetchJson('/api/triage', {
+  return fetchJson(resolveApiUrl('/api/triage'), {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(body),
@@ -117,7 +138,7 @@ export function requestTriage(issueNumber, instruction = '', signal) {
 }
 
 export function submitApproval(payload, signal) {
-  return fetchJson('/api/approve', {
+  return fetchJson(resolveApiUrl('/api/approve'), {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(payload),

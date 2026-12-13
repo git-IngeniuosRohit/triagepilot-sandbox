@@ -307,9 +307,14 @@ export function applyTriageOutcome(rawHealth, result) {
   primary.model = safeString(result.model, primary.model) || primary.model;
   primary.message = 'Primary Gemini processed the most recent AI request.';
   primary.lastChecked = at;
+  if (backup.configured && backup.status === 'active') {
+    backup.status = 'configured';
+    backup.message = 'Backup Gemini is configured and ready.';
+  }
   return {
     ...current,
     primary,
+    backup,
     active: {
       provider: 'primary',
       label: 'Gemini Primary',

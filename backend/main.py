@@ -1,5 +1,6 @@
 import asyncio
 import hashlib
+import inspect
 import json
 import logging
 import os
@@ -210,11 +211,28 @@ _install_redaction_filter()
 
 # === CONFIGURATION ===
 GEMINI_TIMEOUT_SECONDS = _env_float(
-    "GEMINI_TIMEOUT_SECONDS", 60.0, minimum=5.0, maximum=180.0
+    "GEMINI_TIMEOUT_SECONDS", 45.0, minimum=5.0, maximum=180.0
 )
-# Retries after the initial attempt (3 retries == 4 total attempts).
+# Retries after the initial attempt when running without a backup failover
+# target (3 retries == 4 total attempts). When an independent backup provider
+# is configured, _call_gemini_with_failover caps Primary at 1 attempt so
+# timeouts, 503s, and transport failures fail over immediately.
 MAX_GEMINI_RETRIES = 3
 GEMINI_RETRY_DELAYS_SECONDS = (2.0, 4.0, 8.0)
+
+
+def _provider_timeout_seconds(slot: str) -> float:
+    """Resolve the per-attempt timeout for primary or backup Gemini."""
+    env_name = (
+        "GEMINI_PRIMARY_TIMEOUT_SECONDS"
+        if slot == "primary"
+        else "GEMINI_BACKUP_TIMEOUT_SECONDS"
+    )
+    if os.getenv(env_name, "").strip():
+        return _env_float(
+            env_name, GEMINI_TIMEOUT_SECONDS, minimum=5.0, maximum=180.0
+        )
+    return GEMINI_TIMEOUT_SECONDS
 MAX_REQUEST_BYTES = _env_int(
     "MAX_REQUEST_BYTES",
     DEFAULT_MAX_REQUEST_BYTES,
@@ -563,12 +581,16 @@ class _ProviderHealthRegistry:
                     "from an independent Google Cloud project for real quota isolation."
                 )
             elif outcome and outcome.get("outcome") == "success":
-                status = "active" if backup_slot else "healthy"
-                message = (
-                    "Backup Gemini processed the most recent request."
-                    if backup_slot
-                    else "Primary Gemini processed the most recent AI request."
-                )
+                if backup_slot:
+                    if active_source == "backup":
+                        status = "active"
+                        message = "Backup Gemini processed the most recent request."
+                    else:
+                        status = "configured"
+                        message = "Backup Gemini is configured and ready."
+                else:
+                    status = "healthy"
+                    message = "Primary Gemini processed the most recent AI request."
             elif outcome and outcome.get("outcome") == "failure":
                 reason = outcome.get("reason")
                 if reason == "quota_exhausted":
@@ -1477,13 +1499,15 @@ def _call_gemini(
     model: Optional[str] = None,
     comments: Optional[list[dict[str, str]]] = None,
     repo_labels: Optional[list[str]] = None,
+    max_attempts: Optional[int] = None,
+    timeout_seconds: Optional[float] = None,
 ) -> dict[str, Any]:
     """Call one Gemini provider with timeout and bounded retries.
 
     This function handles a single credential. Provider failover is handled by
-    ``_call_gemini_with_failover``. MAX_GEMINI_RETRIES is the number of retries
-    after the initial attempt, so there are 4 total attempts with delays of
-    2s, 4s, and 8s for transient errors.
+    ``_call_gemini_with_failover``. When ``max_attempts`` is omitted,
+    ``1 + MAX_GEMINI_RETRIES`` attempts are made with delays of 2s, 4s, and 8s
+    for transient errors (never retrying 429 quota exhaustion).
     """
     if not api_key or not api_key.strip():
         raise GeminiConfigurationError("Gemini API key is not configured")
@@ -1547,11 +1571,25 @@ def _call_gemini(
         raise GeminiConfigurationError(
             "Gemini client could not be initialized"
         ) from exc
-    max_attempts = 1 + MAX_GEMINI_RETRIES
+    resolved_max_attempts = (
+        max(1, max_attempts)
+        if max_attempts is not None
+        else (1 + MAX_GEMINI_RETRIES)
+    )
+    resolved_timeout = (
+        float(timeout_seconds)
+        if timeout_seconds is not None
+        else float(GEMINI_TIMEOUT_SECONDS)
+    )
     last_error: Optional[BaseException] = None
 
-    for attempt in range(1, max_attempts + 1):
-        logger.info("Gemini API call attempt %s/%s", attempt, max_attempts)
+    for attempt in range(1, resolved_max_attempts + 1):
+        logger.info(
+            "Gemini API call attempt %s/%s (timeout=%.1fs)",
+            attempt,
+            resolved_max_attempts,
+            resolved_timeout,
+        )
 
         try:
             interaction = client.interactions.create(
@@ -1562,7 +1600,7 @@ def _call_gemini(
                     "mime_type": "application/json",
                     "schema": TRIAGE_SCHEMA,
                 },
-                timeout=GEMINI_TIMEOUT_SECONDS,
+                timeout=resolved_timeout,
             )
             return _parse_gemini_response(interaction)
 
@@ -1571,7 +1609,7 @@ def _call_gemini(
             logger.warning(
                 "Gemini response rejected on attempt %s/%s: %s",
                 attempt,
-                max_attempts,
+                resolved_max_attempts,
                 _safe_error_message(exc),
             )
 
@@ -1593,7 +1631,7 @@ def _call_gemini(
             logger.warning(
                 "Gemini API transient error on attempt %s/%s: %s",
                 attempt,
-                max_attempts,
+                resolved_max_attempts,
                 _safe_error_message(exc),
             )
 
@@ -1607,7 +1645,7 @@ def _call_gemini(
             logger.warning(
                 "Gemini transport error on attempt %s/%s: %s",
                 attempt,
-                max_attempts,
+                resolved_max_attempts,
                 _safe_error_message(exc),
             )
 
@@ -1635,17 +1673,18 @@ def _call_gemini(
             logger.warning(
                 "Gemini SDK transient error on attempt %s/%s: %s",
                 attempt,
-                max_attempts,
+                resolved_max_attempts,
                 _safe_error_message(exc),
             )
 
-        if attempt < max_attempts:
+        if attempt < resolved_max_attempts:
             delay = GEMINI_RETRY_DELAYS_SECONDS[attempt - 1]
             logger.info("Gemini call failed. Retrying in %ss...", delay)
             time.sleep(delay)
 
+    noun = "attempt" if resolved_max_attempts == 1 else "attempts"
     raise GeminiUnavailableError(
-        f"Gemini unavailable after {max_attempts} attempts"
+        f"Gemini unavailable after {resolved_max_attempts} {noun}"
     ) from last_error
 
 
@@ -1665,6 +1704,19 @@ def _gemini_result_metadata(
     }
 
 
+def _supported_call_gemini_kwargs(
+    fn: Any, candidate_kwargs: dict[str, Any]
+) -> dict[str, Any]:
+    """Pass optional failover kwargs unless a test stub omits them."""
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return {}
+    if any(param.kind == inspect.Parameter.VAR_KEYWORD for param in params.values()):
+        return dict(candidate_kwargs)
+    return {key: value for key, value in candidate_kwargs.items() if key in params}
+
+
 def _call_gemini_with_failover(
     title: str,
     body: str,
@@ -1682,6 +1734,7 @@ def _call_gemini_with_failover(
     fallback without implying that an AI response was produced.
     """
     primary, backup = _gemini_provider_configs()
+    backup_available = backup.configured and not backup.duplicate_of_primary
 
     primary_error: Optional[GeminiError] = None
     primary_category = ""
@@ -1691,18 +1744,25 @@ def _call_gemini_with_failover(
         p_started = _utc_now_iso()
         p_t0 = time.perf_counter()
         try:
-            kwargs: dict[str, Any] = {"model": primary.model}
+            optional_kwargs: dict[str, Any] = {
+                "max_attempts": 1 if backup_available else 2,
+                "timeout_seconds": _provider_timeout_seconds("primary"),
+            }
             if comments is not None:
-                kwargs["comments"] = comments
+                optional_kwargs["comments"] = comments
             if repo_labels is not None:
-                kwargs["repo_labels"] = repo_labels
+                optional_kwargs["repo_labels"] = repo_labels
+            call_kwargs = {
+                "model": primary.model,
+                **_supported_call_gemini_kwargs(_call_gemini, optional_kwargs),
+            }
             result = _call_gemini(
                 title,
                 body,
                 recent_issues,
                 primary.api_key,
                 instruction,
-                **kwargs,
+                **call_kwargs,
             )
         except GeminiError as exc:
             p_elapsed = (time.perf_counter() - p_t0) * 1000.0
@@ -1783,22 +1843,29 @@ def _call_gemini_with_failover(
             "attempting backup only"
         )
 
-    if backup.configured and not backup.duplicate_of_primary:
+    if backup_available:
         b_started = _utc_now_iso()
         b_t0 = time.perf_counter()
         try:
-            kwargs = {"model": backup.model}
+            optional_kwargs = {
+                "max_attempts": 1,
+                "timeout_seconds": _provider_timeout_seconds("backup"),
+            }
             if comments is not None:
-                kwargs["comments"] = comments
+                optional_kwargs["comments"] = comments
             if repo_labels is not None:
-                kwargs["repo_labels"] = repo_labels
+                optional_kwargs["repo_labels"] = repo_labels
+            call_kwargs = {
+                "model": backup.model,
+                **_supported_call_gemini_kwargs(_call_gemini, optional_kwargs),
+            }
             result = _call_gemini(
                 title,
                 body,
                 recent_issues,
                 backup.api_key,
                 instruction,
-                **kwargs,
+                **call_kwargs,
             )
         except GeminiError as exc:
             b_elapsed = (time.perf_counter() - b_t0) * 1000.0
